@@ -85,6 +85,7 @@ function run_abc_smc(state::ModelState, seed::Int;
     out_dir = mkpath("../data/run_$seed")
     n_cpu   = Threads.nthreads()
     println("ABC-SMC | seed=$seed | $n_cpu threads | $n_dim parameters\n")
+    flush(stdout)
 
     # ── Pre-allocate one SimBuffer per thread ─────────────────────────────
     # Each buffer holds all large arrays needed by simulate!() so that the
@@ -94,6 +95,7 @@ function run_abc_smc(state::ModelState, seed::Int;
     println("Allocating thread-local simulation buffers…")
     buffers = [alloc_sim_buffer(state) for _ in 1:n_cpu]
     println("  $(n_cpu) buffers allocated (≈$(round(Int, Base.summarysize(buffers)/1024^2)) MB total)\n")
+    flush(stdout)
 
     # ── Phase 1: pilot run ────────────────────────────────────────────────
     println("Phase 1 — pilot (n=$pilot_n, using $n_cpu threads)…")
