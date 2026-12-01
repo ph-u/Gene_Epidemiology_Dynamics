@@ -1,10 +1,12 @@
 # Julia environment for the NFDS model — NOT a registered package.
 # name/version/authors are intentionally omitted: those fields are for
 # registered packages; including them without a uuid causes Pkg edge-cases.
-# All five UUIDs are taken directly from the Julia General registry.
+# All UUIDs are taken directly from the Julia General registry.
+# CodecZlib (added 2026-12-01) gzips the per-particle host-state tables.
 
 [deps]
 CSV           = "336ed68f-0bac-5ca0-87d4-7b16caf5d00b"
+CodecZlib     = "944b1d66-785c-5afd-91f1-9de20f533193"
 DataFrames    = "a93c6f00-e57d-5684-b7b6-d8193f3e46c0"
 Distributions = "31c24e10-a181-5473-b8eb-7969acd0382f"
 JLD2          = "033835bb-8acc-5ee8-8aae-3f567f8a3819"
@@ -15,6 +17,7 @@ StatsBase     = "2913bbd2-ae8a-5f71-8c99-4fb6c76f3a91"
 
 [compat]
 CSV           = "0.10"
+CodecZlib     = "0.7"
 DataFrames    = "1.6"
 Distributions = "0.25"
 JLD2          = "0.4"

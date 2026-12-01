@@ -30,8 +30,9 @@
 #   coInf = 0: each person carries one strain (Poisson offspring).
 #   coInf > 0: burst transmission -- a person can receive multiple
 #   bacteria from the same parent (NB offspring), AND bacteria from
-#   different parents can share the same person (cross-genotype
-#   co-infection, controlled by the NB variance).
+#   different parents IN THE SAME DEME can share the same person
+#   (cross-genotype co-infection, controlled by coInf).  A person
+#   never carries bacteria from two demes.
 #
 # INFECTION HISTORY (colonisation history)
 #   Every person (host) gets a unique ID (hID).  When the infection
@@ -174,16 +175,44 @@ m.nfds = function(propStrong, fSelected, wSelected, vSel, migration,
     ## Bacteria from DIFFERENT parents sometimes land in the same person.
     ## The NB variance drives same-genotype bursts; this block merges
     ## distinct-genotype hosts, making the sharing cross-genotype.
+    ## PERFORMANCE FIX (2026-12-01): the original version merged hosts one pair
+    ## at a time with  `for(m in ...) parHID[parHID == b] = a`.  Each
+    ## `parHID == b` scans the WHOLE vector (~1e6 bacteria), and there are
+    ## ~1e5 merges per month, so one simulation took > 17 minutes (99.8 % of
+    ## the profile).  The version below does all merges in ONE pass and gives
+    ## bit-for-bit identical results (same random numbers, same host IDs).
+    ##
+    ## How it works -- think of it as a forwarding-address book:
+    ##   * Parent k (k = 1..nNew, counting only parents with offspring) owns
+    ##     the new host newHIDs[k].
+    ##   * pm is a shuffled list of those parents.  The first nMrg entries are
+    ##     the "receiving" hosts (A); the next nMrg entries are the hosts that
+    ##     move in with them (B).  The A-list and B-list never overlap, so one
+    ##     forwarding step is enough (no chains like B -> A -> C).
+    ##   * fwd[k] = which parent's host the offspring of parent k end up in.
+    ##     It starts as "your own host" (fwd[k] = k) and B-parents are
+    ##     redirected to their partner A.
+    ##
+    ## SAME-DEME RULE (2026-12-01, model owner's decision): pairs are drawn only
+    ## among parents of the SAME deme, so a host never holds bacteria from two
+    ## demes.  Bacteria change deme only by host travel (mWithin) or immigration.
+    ## With one deme this makes the same random draws, and gives the same
+    ## result, as before.
     if(coInf > 0 && nNew >= 2L){
       pMrg = coInf / (1 + coInf)
-      nMrg = rbinom(1L, nNew %/% 2L, pMrg)
-      if(nMrg > 0L && nMrg * 2L <= nNew){
-        pm = sample.int(nNew)
-        for(m in seq_len(nMrg)){
-          a = newHIDs[pm[m]]; b = newHIDs[pm[nMrg + m]]
-          parHID[parHID == b] = a    # all of B's offspring move into A's host
+      fwd  = seq_len(nNew)                         # everyone keeps own host ...
+      pDem = dEme[hasOff]                          # deme of parent k
+      for(dd in seq_len(nD)){
+        idx = if(nD == 1L) seq_len(nNew) else which(pDem == dd)
+        nNd = length(idx)
+        if(nNd < 2L) next
+        nMrg = rbinom(1L, nNd %/% 2L, pMrg)
+        if(nMrg > 0L && nMrg * 2L <= nNd){
+          pm = idx[sample.int(nNd)]                # shuffled parents of deme dd
+          fwd[pm[nMrg + seq_len(nMrg)]] = pm[seq_len(nMrg)]  # ... except B -> A
         }
       }
+      parHID[hasOff] = newHIDs[fwd]                # all of B's offspring move into A's host
     }
 
     ## Expand all vectors to offspring generation
@@ -325,6 +354,18 @@ nfds_jsd = function(x, ss_obs){
   mW = matrix(0, nD, nD)
   for(d1 in seq_len(nD)) for(d2 in seq_len(nD))
     if(d1 != d2) mW[d1, d2] = x[[paste0("mWithin_", d1, "_", d2)]]
+  ## Verbose: print the full parameter vector to stdout before the simulation
+  ## starts so it appears in the LSF .o file.  PID identifies which worker is
+  ## reporting; timestamp lets you correlate with bjobs wall-clock time.
+  ## flush() is mandatory: R workers run non-interactively and buffer stdout;
+  ## without it output may be lost if the process is killed before it exits.
+  cat(sprintf("[%s | PID %d] \xce\xb8: %s\n",
+              format(Sys.time(), "%H:%M:%S"),
+              Sys.getpid(),
+              paste(names(x), sprintf("%.5f", as.numeric(x)),
+                    sep = "=", collapse = "  ")))
+  flush(stdout())
+
   sim = m.nfds(x[["propStrong"]], x[["fSelected"]], x[["wSelected"]], vSel,
                x[["migration"]], x[["coInf"]], mW)
   if(is.null(sim) || any(is.na(sim))){ return(ncol(ss_obs) * log(2)) }

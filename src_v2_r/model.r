@@ -21,16 +21,42 @@ sEed = read.csv("../raw/seed.csv", header = FALSE)[[1]][as.numeric(argv[2])]
 stopifnot(length(sEed) == 1, !is.na(sEed))
 
 ##### Per-run directory (concurrent seeds must NOT share tmp/) #####
-oUtDir = file.path("..", "data", paste0("run_", sEed))
-dir.create(file.path(oUtDir, "tmp"), recursive = TRUE, showWarnings = FALSE)
+## NFDS_OUT (optional, added 2026-12-01) overrides the folder.  src_v2_julia/run.sh
+## sets it to ../data/run_v2_r_<seed> so v1 / v2_r / v2_julia never share a folder.
+oUtDir = Sys.getenv("NFDS_OUT", unset = file.path("..", "data", paste0("run_", sEed)))
+dir.create(oUtDir, recursive = TRUE, showWarnings = FALSE)
 oUtDir = normalizePath(oUtDir, mustWork = TRUE)
+
+## BRREWABC communicates between master and workers by writing one CSV file per
+## simulation into oUtDir/tmp/.  At ~1.8 s per read.csv call and 1,069 calls,
+## this consumed 98.8% of wall time when tmp/ lived on a network/spinning-disk
+## filesystem.  Redirecting tmp/ to /dev/shm (a RAM-backed tmpfs present on
+## Linux hosts including Sanger farm22 nodes) eliminates the filesystem latency.
+## If /dev/shm is unavailable the fallback creates a normal on-disk directory.
+tmpTarget = file.path(oUtDir, "tmp")
+if(dir.exists("/dev/shm")){
+  ramTmp = file.path("/dev/shm", paste0("nfds_", sEed, "_tmp"))
+  dir.create(ramTmp, recursive = TRUE, showWarnings = FALSE)
+  ## Remove any existing directory and replace with a symlink to RAM
+  if(dir.exists(tmpTarget) && !identical(Sys.readlink(tmpTarget), ramTmp))
+    unlink(tmpTarget, recursive = TRUE)
+  if(!file.exists(tmpTarget)) file.symlink(ramTmp, tmpTarget)
+  message(date(), ": BRREWABC tmp/ -> ", ramTmp, " (RAM disk)")
+} else {
+  dir.create(tmpTarget, recursive = TRUE, showWarnings = FALSE)
+  message(date(), ": /dev/shm unavailable; BRREWABC tmp/ on disk")
+}
 Sys.setenv(NFDS_STATE = file.path(oUtDir, "setupState.RData"))
 
 source("setup.r")
 
-## Save BEFORE set.seed() -- workers must not share one RNG state
+## Save BEFORE set.seed() -- workers must not share one RNG state.
+## compress = FALSE: the state file is larger on disk (~3-5x) but loads in
+## ~0.5 s instead of ~8-15 s per worker, because there is no decompression
+## step.  Workers call load(NFDS_STATE) once at cold-start; with 10 workers
+## across a full ABC-SMC run this saves several minutes of pure overhead.
 save(list = ls(envir = globalenv()), file = Sys.getenv("NFDS_STATE"),
-     envir = globalenv(), compress = TRUE)
+     envir = globalenv(), compress = FALSE)
 set.seed(sEed)
 
 ##### Priors (all unif(0,1); m.nfds rescales internally) #####

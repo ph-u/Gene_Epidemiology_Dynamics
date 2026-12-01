@@ -26,7 +26,11 @@ popRunaway = 10 * k
 ## Deme  = site label, e.g. "UK", "NL"
 ## Age   = host age in MONTHS at time of sampling
 ## SC    = sequence cluster -- must be the LAST metadata column
-d0   = read.table(g("data"), header = T, sep = "\t")
+## data.table::fread is 5-10x faster than read.table for wide TSV files.
+## as.data.frame() converts the data.table to a plain data.frame so the rest
+## of setup.r (which uses [, drop=FALSE] and other base-R idioms) is unchanged.
+d0   = as.data.frame(data.table::fread(g("data"), sep = "\t", header = TRUE,
+                                       data.table = FALSE))
 mEnd = which(colnames(d0) == "SC")
 stopifnot(all(c("Time","Deme","Age","SC") %in% colnames(d0)[1:mEnd]))
 
@@ -103,7 +107,8 @@ selMode = data.frame(gene = gNam, strength = as.numeric(selMode), category = "we
 
 ##### === FEATURE: MULTIPLE VACCINES === #####
 ## Roll-out table: Deme | Vaccine | StartMonth | AgeWindow | Uptake
-rOut      = read.table(g("rollout"), header = T, sep = "\t")
+rOut      = as.data.frame(data.table::fread(g("rollout"), sep = "\t", header = TRUE,
+                                            data.table = FALSE))
 rOut$Deme = match(rOut$Deme, dLev)
 stopifnot(all(rOut$Vaccine %in% vtCols), !anyNA(rOut$Deme),
           all(c("StartMonth","AgeWindow") %in% colnames(rOut)), all(rOut$AgeWindow > 0))

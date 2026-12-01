@@ -242,3 +242,44 @@ test_that("nfds_jsd bootstraps itself in a worker with an empty globalenv", {
   expect_false(any(grepl("could not find function|object .* not found", out)))
   expect_true(is.finite(suppressWarnings(as.numeric(tail(out, 1)))))
 })
+
+## Added 2026-12-01 together with the vectorised co-infection merge in nfds.r.
+## Behaviour pinned here:
+##   * coInf = 0  -> nobody shares a host with a bacterium from another parent,
+##                   so every host carries exactly ONE genotype;
+##   * coInf > 0  -> some hosts are shared by bacteria from different parents
+##                   (cross-genotype co-infection).
+## Since 2026-12-01 (model owner's decision) merges pair parents of the SAME deme
+## only; the deme rule is pinned by the next test.
+test_that("co-infection merges hosts across genotypes only when coInf > 0", {
+  load_model()
+  genoPerHost <- function(hs) tapply(hs$geno, hs$hID, function(z) length(unique(z)))
+
+  set.seed(3); r0 <- mn(coInf = 0,  migration = 0, keepGenotypes = TRUE)
+  set.seed(3); r1 <- mn(coInf = .9, migration = 0, keepGenotypes = TRUE)
+  expect_false(is.null(r0)); expect_false(is.null(r1))
+
+  expect_true(all(genoPerHost(r0$hostState) == 1))   # no cross-genotype sharing
+  expect_true(any(genoPerHost(r1$hostState) >  1))   # cross-genotype sharing exists
+  expect_true(any(r1$hostState$coInfected))
+})
+
+## Added 2026-12-01: a host only carries bacteria from its own deme.  Bacteria
+## move between demes only with their host (mWithin) or arrive as immigrants, so
+## mWithin is the only way an infection crosses demes.  The fixture has 3 demes.
+test_that("co-infection never puts bacteria from two demes in one host", {
+  load_model()
+  demePerHost <- function(hs) tapply(hs$deme, hs$hID, function(z) length(unique(z)))
+  genoPerHost <- function(hs) tapply(hs$geno, hs$hID, function(z) length(unique(z)))
+  expect_gt(nD, 1L)
+  for (mw in c(0, .1)) for (sd in 1:3) {
+    set.seed(sd); r <- mn(coInf = .9, migration = .02, mWithin = mw, keepGenotypes = TRUE)
+    if (is.null(r)) next
+    expect_true(all(demePerHost(r$hostState) == 1))
+    expect_true(any(genoPerHost(r$hostState) > 1))     # co-infection still happens
+  }
+  ## the clearance history agrees: one deme per host ID there too
+  set.seed(4); r <- mn(coInf = .9, mWithin = .1, keepGenotypes = TRUE)
+  expect_false(is.null(r))
+  expect_true(all(tapply(r$hHist$deme, r$hHist$hID, function(z) length(unique(z))) == 1))
+})

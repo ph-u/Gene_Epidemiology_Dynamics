@@ -3,6 +3,7 @@
 p_*
 *.sw*
 data
+work
 res
 run_*
 .Rhistory

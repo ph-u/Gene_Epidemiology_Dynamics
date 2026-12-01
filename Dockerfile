@@ -7,6 +7,12 @@ COPY env.yaml /tmp/env.yaml
 RUN micromamba install -y -n base -f /tmp/env.yaml && micromamba clean --all --yes
 ENV PATH=/opt/conda/bin:$PATH
 
+# ── BRREWABC (ABC-SMC engine of the R models v1 and v2_r) ─────────────────────
+# Not on conda-forge; pinned to the commit both R models were developed with.
+# Its R dependencies come from env.yaml, so nothing is compiled here.
+RUN Rscript -e "remotes::install_github('GaelBn/BRREWABC@2dd5077', upgrade='never')" \
+    && Rscript -e "library(BRREWABC); library(data.table)"
+
 # ── Julia 1.11 ────────────────────────────────────────────────────────────────
 # Installed directly from julialang.org to guarantee the pinned version.
 # conda-forge's Julia package is typically one minor version behind.
@@ -32,10 +38,12 @@ ENV JULIA_DEPOT_PATH=/opt/julia-depot
 # ── Julia packages ────────────────────────────────────────────────────────────
 # Instantiate from Project.toml so the exact versions from [compat] are locked.
 # Precompiling here means zero compilation time at first run on the cluster.
-COPY src/Project.toml /src/Project.toml
+# (2026-12-01) the Julia model moved from src/ to src_v2_julia/ (→ /src_j);
+# Project.toml must sit in the same folder that --project points to.
+COPY src_v2_julia/Project.toml /src_j/Project.toml
 ENV JULIA_CPU_TARGET="generic"
 RUN mkdir -p /opt/julia-depot && \
-    julia --project=/src -e ' \
+    julia --project=/src_j -e ' \
     using Pkg; \
     Pkg.instantiate(); \
     Pkg.precompile(); \
@@ -43,21 +51,30 @@ RUN mkdir -p /opt/julia-depot && \
     '
 
 # ── Repository contents ───────────────────────────────────────────────────────
+# All three model versions live side by side in one image:
+#   /src_v1  baseline R model     (src_v1/*.1.r renamed to the names they source)
+#   /src_r   expanded R model     (src_v2_r/)
+#   /src_j   expanded Julia model (src_v2_julia/, default; holds run.sh)
 COPY raw /raw
-COPY src /src
-# /data is created empty; mount real data at run time:
-#   docker run -v /host/data:/data gdyn julia --project=/src --threads N /src/model.jl /data/input.csv 1
+COPY src_v1/model.1.r /src_v1/model.r
+COPY src_v1/setup.1.r /src_v1/setup.r
+COPY src_v1/nfds.1.r  /src_v1/nfds.r
+COPY src_v1/src.1.r   /src_v1/src.r
+COPY src_v2_r /src_r
+COPY src_v2_julia /src_j
+# /data is created empty; mount real data at run time, e.g.
+#   docker run -v /host/data:/data gdyn bash /src_j/run.sh v2_julia 1
 RUN mkdir -p /data
 
 # Thread control: let the caller set JULIA_NUM_THREADS at runtime.
 # OMP/BLAS flags prevent accidental over-subscription with BLAS threads.
 ENV JULIA_NUM_THREADS=auto
 ENV OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
-ENV PATH=/src:${PATH}
-WORKDIR /src
+ENV PATH=/src_r:/src_j:${PATH}
+WORKDIR /src_j
 
 # Smoke test
 CMD ["julia", "--version"]
 # Build:  podman build --tag gdyn .
-# Run:    podman run --rm -it --threads 10 gdyn \
-#           julia --project=/src --threads 10 /src/model.jl ../data/input.csv 1
+# Run:    podman run --rm -v $PWD/data:/data -e NFDS_THREADS=7 -w /src_j gdyn \
+#           bash run.sh [v2_julia|v2_r|v1] <seed entry>
