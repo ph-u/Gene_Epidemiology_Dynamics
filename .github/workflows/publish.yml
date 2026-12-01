@@ -74,11 +74,14 @@ jobs:
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
 
-      # Pull the image we just built by its immutable digest and verify that
-      # Julia starts correctly and every required package loads from the
-      # /src project environment (which exercises JULIA_DEPOT_PATH=/opt/julia-depot).
-      # If any `using` statement fails the step exits non-zero and the workflow fails.
-      - name: Verify Julia and packages are callable from container
+      # Pull the image we just built by its immutable digest and check that all
+      # three model versions can run inside it:
+      #   * Julia starts and every package loads from /src_j (the v2_julia project),
+      #     which exercises JULIA_DEPOT_PATH=/opt/julia-depot;
+      #   * the v2_julia test suite passes inside the image (Julia 1.11, as on the farm);
+      #   * R loads BRREWABC and data.table, and every v1 / v2_r script parses.
+      # Any failure exits non-zero and the workflow fails.
+      - name: Verify the image runs all three model versions
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
           # steps.meta.outputs.tags is always lowercase (e.g. ghcr.io/ph-u/gene_epidemiology_dynamics:latest).
@@ -87,6 +90,7 @@ jobs:
           # must NOT use env.REGISTRY/env.IMAGE_NAME to build the pull target.
           TAGS: ${{ steps.meta.outputs.tags }}
         run: |
+          set -euo pipefail
           # Strip the ":latest" tag suffix from the first tag to get the bare repo path,
           # then pin to the immutable digest instead.  This is always lowercase.
           REPO=$(echo "${TAGS}" | head -1 | sed 's/:.*//')
@@ -96,15 +100,27 @@ jobs:
           echo "=== Julia version ==="
           docker run --rm "${IMAGE}" julia --version
 
-          echo "=== Package load check ==="
+          echo "=== Julia package load check (/src_j) ==="
           docker run --rm "${IMAGE}" \
-            julia --project=/src -e '
-              using CSV, DataFrames, Distributions, JLD2, StatsBase
+            julia --project=/src_j -e '
+              using CSV, DataFrames, Distributions, JLD2, StatsBase, CodecZlib
               println("All packages loaded OK")
-              println("  CSV           v", pkgversion(CSV))
-              println("  DataFrames    v", pkgversion(DataFrames))
-              println("  Distributions v", pkgversion(Distributions))
-              println("  JLD2          v", pkgversion(JLD2))
-              println("  StatsBase     v", pkgversion(StatsBase))
+              for m in (CSV, DataFrames, Distributions, JLD2, StatsBase, CodecZlib)
+                  println("  ", rpad(string(m), 14), "v", pkgversion(m))
+              end
             '
 
+          echo "=== v2_julia unit tests inside the image ==="
+          # The checkout is mounted read-only, so the tests cannot change it.
+          docker run --rm -v "${GITHUB_WORKSPACE}:/repo:ro" -w /repo "${IMAGE}" \
+            julia --project=/src_j --threads auto tests_v2_julia/runtests.jl
+
+          echo "=== R packages and v1 / v2_r scripts ==="
+          docker run --rm "${IMAGE}" Rscript -e '
+            suppressPackageStartupMessages({ library(BRREWABC); library(data.table) })
+            cat("BRREWABC  ", as.character(packageVersion("BRREWABC")), "\n")
+            cat("data.table", as.character(packageVersion("data.table")), "\n")
+            for (f in c(Sys.glob("/src_v1/*.r"), Sys.glob("/src_r/*.r"))) {
+              invisible(parse(f)); cat("parse OK ", f, "\n")
+            }
+          '

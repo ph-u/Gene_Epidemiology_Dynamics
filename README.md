@@ -71,6 +71,7 @@ budget, and launches the model. LSF logs go to `../work/pj01-<version>-<job>-<in
 ├── data/                    input data + outputs (not in git)
 ├── raw/                     seed.csv, parameter tables, templates
 ├── Dockerfile  env.yaml     one image for all three versions
+├── .github/workflows/       unit-test.yaml (3 test jobs) · publish.yml (build, sign, test the image)
 └── work/                    scratch space (LSF logs); expected to be empty in git
 ```
 
@@ -380,6 +381,21 @@ history. The Julia suite also checks the ABC against BRREWABC's algorithm
 (Latin hypercube, truncated kernel, importance weights, thresholds, output
 files), reproducibility for a seed, re-used buffers and the buffer pool.
 
+**GitHub Actions.** Every push to `master` and every pull request runs
+`.github/workflows/unit-test.yaml`, with one job per version:
+
+| job | runs | on |
+|---|---|---|
+| `v2_julia` | `tests_v2_julia/runtests.jl` with `--project=src_v2_julia` | Julia 1.11 |
+| `v2_r` | `tests_v2_r` with `NFDS_SRC=src_v2_r` | R 4.5 + BRREWABC `2dd5077` + data.table |
+| `v1` | `tests_v1` against renamed copies of `src_v1/*.1.r` | R 4.5 + BRREWABC `2dd5077` |
+
+Each job also checks the layout, parses every script and fails if the tests
+changed any file in the checkout. `publish.yml` builds, pushes and signs the
+image, then checks it can run all three versions: Julia packages load from
+`/src_j`, the v2_julia tests pass inside the image, R loads BRREWABC and
+data.table, and every v1 and v2_r script parses.
+
 ---
 
 ## 10. Known issues / open decisions
@@ -399,7 +415,7 @@ files), reproducibility for a seed, re-used buffers and the buffer pool.
 3. **Confirmed 2026-12-01: strong-locus ranking (all versions)**: loci with the
    *smallest* deviation statistic get the strong coefficient (`order(strength)`).
    This is intended: they stand for genes core to survival in the scenario.
-4. `.github/workflows/` still reference the old `src/` layout.
+4. **Resolved 2026-12-01:** `.github/workflows/` now follow the per-version layout (§9).
 5. Memory is verified locally (Julia 1.13); confirm on the farm (Julia 1.11) with
    the `RSS_MB` column of the log (expected ≲ 2–3 GB with 7 threads).
 

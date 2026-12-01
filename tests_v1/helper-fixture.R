@@ -34,6 +34,9 @@ make_fixture <- function(seed = 42L) {
     Type  = c("data", "population", "percentage initial infected", "vaccine start month"),
     Value = c(file.path(dir, "data", "data.tsv"), "1000", "100", "0")),
     file.path(dir, "data", "input.csv"), row.names = FALSE, quote = FALSE)
+  ## v1 model.r defaults to ../raw/input.csv (setup.r alone to ../data/input.csv),
+  ## so the config must exist in both places.
+  file.copy(file.path(dir, "data", "input.csv"), file.path(dir, "raw", "input.csv"))
 
   write.table(c(11, 22, 33), file.path(dir, "raw", "seed.csv"),
               row.names = FALSE, col.names = FALSE, sep = ",")

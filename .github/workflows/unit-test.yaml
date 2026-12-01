@@ -1,5 +1,12 @@
 name: unit tests
 
+# Three jobs, one per model version:
+#   v2_julia  Julia, src_v2_julia/ + tests_v2_julia/   model behaviour + ABC algorithm
+#   v2_r      R,     src_v2_r/     + tests_v2_r/       model behaviour (same checks as v2_julia)
+#   v1        R,     src_v1/       + tests_v1/         technical CI of the v1 baseline
+# Each job checks the layout, parses every source file, runs its tests and then
+# fails if the test run changed any file in the checkout.
+
 on:
   push:
     branches: ['master']
@@ -9,9 +16,13 @@ on:
 permissions:
   contents: read
 
+env:
+  BRREWABC_REF: 2dd5077            # same pin as the Dockerfile
+
 jobs:
-  unit-tests:
-    name: Julia ${{ matrix.julia-version }}
+  # ─────────────────────────────────────────────────────────────────────────────
+  v2_julia:
+    name: v2_julia (Julia ${{ matrix.julia-version }})
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -19,7 +30,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        julia-version: ['1.11']   # pinned: last version with verified package compat
+        julia-version: ['1.11']      # the farm and the Docker image use 1.11
 
     steps:
       - name: Checkout
@@ -28,16 +39,15 @@ jobs:
       - name: Check repository layout
         run: |
           set -euo pipefail
-          for f in func.jl nfds.jl model.jl preprocess--mass.jl; do
-            test -f "src/$f" || { echo "::error::src/$f is missing"; exit 1; }
+          for f in Project.toml func.jl nfds.jl model.jl preprocess--mass.jl run.sh sangerHPC.sh sangerHPC_child.sh; do
+            test -f "src_v2_julia/$f" || { echo "::error::src_v2_julia/$f is missing"; exit 1; }
+          done
+          for f in func.jl nfds.jl model.jl; do
             n=$(find . -name "$f" -not -path './.git/*' | wc -l)
-            test "$n" -eq 1 || { echo "::error::$f must exist only in src/ (found $n copies)"; exit 1; }
+            test "$n" -eq 1 || { echo "::error::$f must exist only in src_v2_julia/ (found $n copies)"; exit 1; }
           done
-          for d in tests raw; do
-            test -d "$d" || { echo "::error::$d/ is missing"; exit 1; }
-          done
-          test -f "src/Project.toml"      || { echo "::error::src/Project.toml missing"; exit 1; }
-          test -f "tests/runtests.jl"     || { echo "::error::tests/runtests.jl missing"; exit 1; }
+          test -f tests_v2_julia/runtests.jl || { echo "::error::tests_v2_julia/runtests.jl is missing"; exit 1; }
+          test -d raw || { echo "::error::raw/ is missing"; exit 1; }
           echo "layout OK"
 
       - name: Set up Julia
@@ -47,27 +57,101 @@ jobs:
 
       - name: Cache Julia packages
         uses: julia-actions/cache@v1
-        # v1 auto-generates the cache key from Project.toml; no inputs needed.
 
       - name: Install Julia packages
         env:
           GITHUB_PAT: ${{ secrets.GITHUB_TOKEN }}
-        run: julia --project=src -e 'using Pkg; Pkg.instantiate()'
+        run: julia --project=src_v2_julia -e 'using Pkg; Pkg.instantiate(); Pkg.precompile()'
 
       - name: Syntax check
-        # Parses each file's AST without executing it.
-        # Key fix: earlier version used `$src` in a bash double-quoted string,
-        # which bash expanded as an empty variable before Julia ever ran.
-        # Now: bash only expands $f (the loop variable); Julia sees no $ at all.
-        # Meta.parseall throws ParseError on any syntax mistake.
         run: |
           set -euo pipefail
-          for f in src/func.jl src/nfds.jl src/model.jl src/preprocess--mass.jl; do
-            julia --startup-file=no -e "
-              code = read(\"$f\", String)
-              Meta.parseall(code)
-              println(\"parse OK  $f\")
-            " || { echo "::error::Syntax error in $f"; exit 1; }
+          for f in src_v2_julia/*.jl tests_v2_julia/runtests.jl; do
+            julia --startup-file=no -e "Meta.parseall(read(\"$f\", String)); println(\"parse OK  $f\")" \
+              || { echo "::error::Syntax error in $f"; exit 1; }
+          done
+
+      - name: Snapshot working tree
+        run: |
+          find . -path ./.git -prune -o -type f -print0 \
+            | sort -z | xargs -0 -r md5sum > /tmp/tree-before.md5
+
+      - name: Run unit tests
+        run: julia --project=src_v2_julia --threads auto tests_v2_julia/runtests.jl
+
+      - name: Working tree must be untouched
+        run: |
+          set -euo pipefail
+          find . -path ./.git -prune -o -type f -print0 \
+            | sort -z | xargs -0 -r md5sum > /tmp/tree-after.md5
+          if ! diff -u /tmp/tree-before.md5 /tmp/tree-after.md5; then
+            echo "::error::the test run wrote real repository files"
+            exit 1
+          fi
+          echo "working tree untouched"
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  v2_r:
+    name: v2_r (R ${{ matrix.r-version }})
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        r-version: ['4.5']
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check repository layout
+        run: |
+          set -euo pipefail
+          for f in src.r setup.r nfds.r model.r run.sh sangerHPC.sh sangerHPC_child.sh; do
+            test -f "src_v2_r/$f" || { echo "::error::src_v2_r/$f is missing"; exit 1; }
+          done
+          for f in src.r setup.r nfds.r model.r; do
+            n=$(find . -name "$f" -not -path './.git/*' | wc -l)
+            test "$n" -eq 1 || { echo "::error::$f must exist only in src_v2_r/ (found $n copies)"; exit 1; }
+          done
+          for t in helper-fixture.R test-src.R test-nfds.R test-model.R; do
+            test -f "tests_v2_r/$t" || { echo "::error::tests_v2_r/$t is missing"; exit 1; }
+          done
+          ln -s src_v2_r/model.r /tmp/_symtest && rm /tmp/_symtest     # fixture links source files
+          echo "layout OK"
+
+      - name: Set up R
+        uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: ${{ matrix.r-version }}
+          use-public-rspm: true
+
+      - name: Cache R library
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.R_LIBS_USER }}
+          key: ${{ runner.os }}-r-${{ matrix.r-version }}-brrewabc-${{ env.BRREWABC_REF }}-dt
+          restore-keys: ${{ runner.os }}-r-${{ matrix.r-version }}-
+
+      - name: Install R packages
+        shell: Rscript {0}
+        env:
+          GITHUB_PAT: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          for (p in c("testthat", "remotes", "data.table"))
+            if (!requireNamespace(p, quietly = TRUE)) install.packages(p)
+          if (!requireNamespace("BRREWABC", quietly = TRUE))
+            remotes::install_github("GaelBn/BRREWABC", ref = Sys.getenv("BRREWABC_REF"),
+                                    upgrade = "never")
+          cat("BRREWABC ", as.character(packageVersion("BRREWABC")), "\n")
+
+      - name: Parse check
+        run: |
+          set -euo pipefail
+          for f in src_v2_r/*.r tests_v2_r/*.R; do
+            Rscript -e "invisible(parse('$f')); cat('parse OK  $f\n')"
           done
 
       - name: Snapshot working tree
@@ -77,8 +161,8 @@ jobs:
 
       - name: Run unit tests
         env:
-          JULIA_NUM_THREADS: auto
-        run: julia --project=src --threads auto tests/runtests.jl
+          NFDS_SRC: ${{ github.workspace }}/src_v2_r
+        run: Rscript -e 'testthat::test_dir("tests_v2_r", stop_on_failure = TRUE)'
 
       - name: Working tree must be untouched
         run: |
@@ -86,7 +170,95 @@ jobs:
           find . -path ./.git -prune -o -type f -print0 \
             | sort -z | xargs -0 -r md5sum > /tmp/tree-after.md5
           if ! diff -u /tmp/tree-before.md5 /tmp/tree-after.md5; then
-            echo "::error::the test run wrote real repository files"
+            echo "::error::the test run read or wrote real repository files"
+            exit 1
+          fi
+          echo "working tree untouched"
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  v1:
+    name: v1 (R ${{ matrix.r-version }})
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        r-version: ['4.5']
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check repository layout
+        run: |
+          set -euo pipefail
+          for f in src model setup nfds; do
+            test -f "src_v1/$f.1.r" || { echo "::error::src_v1/$f.1.r is missing"; exit 1; }
+          done
+          for t in helper-fixture.R test-src.R test-nfds.R test-model.R; do
+            test -f "tests_v1/$t" || { echo "::error::tests_v1/$t is missing"; exit 1; }
+          done
+          echo "layout OK"
+
+      # v1 scripts source each other by plain names (setup.r, nfds.r, ...), so the
+      # tests run against renamed copies outside the checkout, as in the Docker image.
+      - name: Stage v1 sources under their plain names
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/src_v1"
+          for f in src model setup nfds; do cp "src_v1/$f.1.r" "$RUNNER_TEMP/src_v1/$f.r"; done
+          ls -l "$RUNNER_TEMP/src_v1"
+
+      - name: Set up R
+        uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: ${{ matrix.r-version }}
+          use-public-rspm: true
+
+      - name: Cache R library
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.R_LIBS_USER }}
+          key: ${{ runner.os }}-r-${{ matrix.r-version }}-brrewabc-${{ env.BRREWABC_REF }}-v1
+          restore-keys: ${{ runner.os }}-r-${{ matrix.r-version }}-
+
+      - name: Install R packages
+        shell: Rscript {0}
+        env:
+          GITHUB_PAT: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          for (p in c("testthat", "remotes"))
+            if (!requireNamespace(p, quietly = TRUE)) install.packages(p)
+          if (!requireNamespace("BRREWABC", quietly = TRUE))
+            remotes::install_github("GaelBn/BRREWABC", ref = Sys.getenv("BRREWABC_REF"),
+                                    upgrade = "never")
+
+      - name: Parse check
+        run: |
+          set -euo pipefail
+          for f in src_v1/*.1.r tests_v1/*.R; do
+            Rscript -e "invisible(parse('$f')); cat('parse OK  $f\n')"
+          done
+
+      - name: Snapshot working tree
+        run: |
+          find . -path ./.git -prune -o -type f -print0 \
+            | sort -z | xargs -0 -r md5sum > /tmp/tree-before.md5
+
+      - name: Run unit tests
+        run: |
+          export NFDS_SRC="$RUNNER_TEMP/src_v1"
+          Rscript -e 'testthat::test_dir("tests_v1", stop_on_failure = TRUE)'
+
+      - name: Working tree must be untouched
+        run: |
+          set -euo pipefail
+          find . -path ./.git -prune -o -type f -print0 \
+            | sort -z | xargs -0 -r md5sum > /tmp/tree-after.md5
+          if ! diff -u /tmp/tree-before.md5 /tmp/tree-after.md5; then
+            echo "::error::the test run read or wrote real repository files"
             exit 1
           fi
           echo "working tree untouched"
