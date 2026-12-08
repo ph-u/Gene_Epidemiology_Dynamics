@@ -9,11 +9,11 @@
 This repository holds **three versions** of the same model. They share one data
 folder, one container image and one HPC launcher.
 
-| version | folder | language | role | status (2026-12-01) |
+| version | folder | language | role | status (2026-12-08) |
 |---|---|---|---|---|
 | **v1** | `src_v1/` | R + BRREWABC | **Benchmark.** Translation of the 2017 C++ model. Do not modify. | Reproduces the published behaviour. |
-| **v2_r** | `src_v2_r/` | R + BRREWABC | Expanded model (metapopulation, multi-vaccine, age, co-infection, host history). | Forward simulations match v1 on the Massachusetts data (§8). |
-| **v2_julia** | `src_v2_julia/` | Julia 1.11 | **Latest / default.** Multithreaded port of v2_r; same model and same ABC-SMC algorithm as BRREWABC. | Aligned with v2_r on 2026-12-01; forward simulations match v1/v2_r (§8). Bounded memory (§7). |
+| **v2_r** | `src_v2_r/` + `src_v2_c/` | R + BRREWABC, simulation in C | Expanded model (metapopulation, multi-vaccine, age, Pareto transmission, immunity clearance, co-infection with strain ceiling, host history). | Simulation runs in the shared C core since 2026-12-08 (§7); with the new mechanisms off it matches v1 (§8). |
+| **v2_julia** | `src_v2_julia/` + `src_v2_c/` | Julia 1.11, simulation in C | **Latest / default.** Same model as v2_r (the SAME C core) with a multithreaded ABC-SMC that follows BRREWABC. | Gives results identical to v2_r for the same seed (§8). |
 
 ---
 
@@ -24,7 +24,7 @@ Choose the version with the first argument:
 
 ```bash
 cd src_v2_julia
-bash sangerHPC.sh                 # v2_julia (default): 7 threads, 8000 MB, queue "week"
+bash sangerHPC.sh                 # v2_julia (default): 7 threads, 8000 MB, queue "basement"
 bash sangerHPC.sh v2_r            # expanded R model:   20 slots, 12000 MB, "basement"
 bash sangerHPC.sh v1              # baseline R model:   20 slots, 12000 MB, "basement"
 bash sangerHPC.sh v2_julia 10 12000 long    # override threads, memory (MB), queue
@@ -32,10 +32,25 @@ bash sangerHPC.sh v2_julia 10 12000 long    # override threads, memory (MB), que
 
 `sangerHPC.sh [version] [threads] [memory_MB] [queue]`:
 
-1. pulls `ghcr.io/ph-u/gene_epidemiology_dynamics:latest`;
-2. fills the placeholders in `sangerHPC_child.sh` and writes `sC.sh`;
-3. submits **one LSF array job with one element per line of `../upload/seed.csv`**.
-   On the OpenStack VM (`$USER == ubuntu`) it runs the seeds locally instead, 2 at a time.
+1. pulls `ghcr.io/ph-u/gene_epidemiology_dynamics:latest` (the C simulation
+   core is pre-built inside it);
+2. **v2 versions — one pilot job first** (`sP.sh`, `NFDS_STAGE=pilot`): finds
+   the *good region* of distances once (§5.1) and writes
+   `data/good_region_<version>.csv`;
+3. submits **one LSF array job with one element per line of `../upload/seed.csv`**
+   (`sC.sh`, 10 seeds = 10 fits). It waits for the pilot (`#BSUB -w "done(…)"`),
+   and **every fit uses the same good region** from that file;
+4. an existing `good_region_<version>.csv` is reused (no new pilot);
+   `NFDS_REPILOT=1 bash sangerHPC.sh …` forces a new one (e.g. new data).
+   On the OpenStack VM (`$USER == ubuntu`) the pilot runs first, then the seeds
+   locally, 2 at a time.
+
+**Time limits and restarts.** A fit resumes automatically from the generations
+already saved in its folder. Both v2 versions use the `basement` queue (long
+jobs) by default; if a job still stops early (queue limit, node failure, or a
+shorter queue given as the 4th argument), run the same `sangerHPC.sh` command again: the pilot is reused and
+each fit continues where it stopped. The log prints the run time and
+simulations per second of every generation (§7.2).
 
 Inside the container each array element runs `run.sh <version> <seed entry>`.
 `run.sh` changes into the right model folder, sets the thread count and memory
@@ -52,12 +67,17 @@ budget, and launches the model. LSF logs go to `../work/pj01-<version>-<job>-<in
 ├── src_v2_r/                v2 in R
 │   ├── model.r              ABC-SMC driver (BRREWABC) + posterior re-simulation/export
 │   ├── setup.r              data preparation  (sourced by model.r and by workers)
-│   ├── nfds.r               individual-based simulation m.nfds() + distance nfds_jsd()
+│   ├── nfds.r               front end of the C core: m.nfds(), nfds_jsd(), data hand-over
 │   ├── src.r                helpers (config lookup, barcodes, class counts, history stats)
 │   └── preprocess--mass.r   mass.input → pp-mass.tsv + pp-roll.tsv
+├── src_v2_c/                shared C simulation core for BOTH v2 models (since 2026-12-08)
+│   ├── nfds_core.c          the monthly simulation (model, random numbers, samplers)
+│   ├── nfds_core.h          interface: struct nfds_data, nfds_simulate(), nfds_record
+│   ├── nfds_r.c             R glue (.Call); no model logic
+│   └── build.sh             builds lib/libnfds.<so|dylib> (Julia) and lib/nfds_r.so (R)
 ├── src_v2_julia/            v2 in Julia (default) — also holds the HPC scripts for ALL versions
 │   ├── model.jl             ABC-SMC (BRREWABC algorithm, threads + buffer pool) + posterior export
-│   ├── nfds.jl              ModelState build (= setup.r) + simulate!() (= m.nfds) + SimBuffer/BufferPool
+│   ├── nfds.jl              ModelState build (= setup.r) + simulate!() → C core + SimBuffer/BufferPool
 │   ├── func.jl              JSD, config reader, weighted sampling
 │   ├── preprocess--mass.jl  Julia port of the preprocessing
 │   ├── Project.toml         Julia packages
@@ -168,15 +188,20 @@ and its C++ source in this model was resolved in favour of the published behavio
 | **Metapopulation** | `nD` demes, each with its own carrying capacity (∝ isolates) and its own pre-vaccine equilibrium | — |
 | **Heterogeneous migration** | directed host movement between every pair of demes | `mWithin_d1_d2` (nD × (nD−1)) |
 | **Multiple vaccines** | per-vaccine efficacy, per-deme start month, age window and uptake | `vSelected1…n` |
-| **Host age structure** | every transmission draws a new host age from the observed per-deme distribution; this decides vaccine coverage | — |
-| **Co-infection** | `coInf > 0` → Negative-Binomial (over-dispersed) offspring, and hosts of different parents **in the same deme** are also merged. A host never carries bacteria from two demes, so bacteria cross demes only with travelling hosts (`mWithin`) or as immigrants | `coInf` |
+| **Host age structure** | every host draws an age each month from the observed per-deme distribution; this decides vaccine coverage | — |
+| **Pareto transmission** (2026-12-08) | offspring ~ Poisson(λ·W), W ~ Pareto(α) scaled to mean 1: same mean, heavy-tailed spread (a few bacteria transmit a lot); α → ∞ gives Poisson | `paretoAlpha` |
+| **Immunity clearance** (2026-12-08) | each bacterium is cleared with fixed probability x_m before it transmits; this lowers the equilibrium population to ≈ (1 − x_m)·K (the crowding term does not cancel it) | `x_m` |
+| **Co-infection** | each parent's offspring go together into one host; with probability coInf/(1+coInf) they land in a host already infected this month **in the same deme**. A host never carries bacteria from two demes, so bacteria cross demes only with travelling hosts (`mWithin`) or as immigrants | `coInf` |
+| **Strain ceiling** (2026-12-08) | each host holds at most C strains, C = 1 + ⌊X⌋, X ~ Exponential(mean λ_c); a new strain arriving at a full host is **blocked and lost**. λ_c has a Poisson(mean 2) prior. Few, host-specific co-colonising strains: J Clin Microbiol 2011 ([10.1128/jcm.00157-11](https://doi.org/10.1128/jcm.00157-11)); Nat Microbiol 2022 ([10.1038/s41564-022-01238-1](https://doi.org/10.1038/s41564-022-01238-1)) | `lambdaC_q` |
 | **Host / infection history** | host IDs, cleared-infection book (`hHist`), final host snapshot | — |
 | **Locus filter** | 5–95 % computed on **pre-vaccine** isolates only | — |
 
-Other v2_r differences from v1 that matter when comparing posteriors:
-`fSelected` prior U(1e-6, 0.22) (v1: U(1e-6, 1)); new free parameter `coInf`
-(v1 is Poisson); immigrant numbers use the post-reproduction population size;
-up to 1000 ABC generations (v1: 500).
+Other v2 differences from v1 that matter when comparing posteriors:
+`fSelected` prior U(1e-6, 0.22) (v1: U(1e-6, 1)); new free parameters
+`coInf`, `paretoAlpha`, `x_m`, `lambdaC_q` (v1 is Poisson with none of these);
+immigrant numbers use the post-reproduction population size; up to 1000 ABC
+generations (v1: 500).  Before 2026-12-08 `coInf` was the Negative-Binomial
+over-dispersion; it now only sets how often offspring land in an occupied host.
 
 ### 4.4 Parameters and priors
 
@@ -186,7 +211,10 @@ up to 1000 ABC generations (v1: 500).
 | `fSelected` σ_f | U(1e-6, 1) | U(1e-6, 0.22); log1p(σ_f) |
 | `wSelected` σ_w | U(1e-6, 0.15) | U(1e-6, 0.15); log1p(σ_w) |
 | `migration` *m* | U(0,1) × 0.2 | U(0,1) × 0.2 |
-| `coInf` | — | U(0,1) |
+| `coInf` | — | U(0,1); landing probability coInf/(1+coInf) |
+| `paretoAlpha` α | — | U(1.05, 5); W ~ Pareto(α, x_min = (α−1)/α) |
+| `x_m` | — | U(0,1); immunity clearance probability per month |
+| `lambdaC_q` | — | U(0,1); λ_c = Poisson(2) quantile of `lambdaC_q`, so λ_c has a Poisson(mean 2) prior (BRREWABC only supports uniform priors). Exports also report `lambdaC` = λ_c |
 | `mWithin_d1_d2` | — | U(0,1) × 0.1 |
 | `vSelected<v>` σ_v | U(0,1) × 0.5 | U(0,1) × 0.5 |
 
@@ -213,11 +241,35 @@ julia --project=. --threads 7 model.jl ../data/input.csv 1725353    # seed VALUE
   simulations and stops (same as v2_r's pilot mode).
 * ABC settings are keyword arguments of `run_abc_smc` in `model.jl`; the
   defaults are model.r's BRREWABC settings: 500 particles per generation,
-  ≤ 1000 generations, next ε = 90 % quantile, stop at ε ≤ 0.05 or when the
-  acceptance rate falls below 0.1 %, generation 1 = Latin hypercube.
+  ≤ 1000 generations, next ε = 90 % quantile, stop when the acceptance rate
+  falls below 0.1 % or a generation needs > 100 000 proposals, generation 1 =
+  Latin hypercube.
+* **Stopping in the good region (2026-12-08, both v2 versions).** ε = 0.05 is
+  never reached on real data (good parameters still give 0.15–0.18 on
+  Massachusetts), so a fit would only end when the acceptance rate collapses.
+  Instead, before the fit a **pilot** finds the *good region*: the spread of
+  distances that good parameter values produce (search for good parameters
+  with every point scored by the mean of 3 runs; best point re-run 32 times;
+  region = 5 %–95 % of those distances). The fit's final threshold is placed
+  **inside** that region: as soon as the usual next ε is ≤ the region's upper
+  edge it is clamped into [lo, hi], one last generation runs, and the fit
+  stops. Files: `res/csv/pilot_good_region.csv` (lo, hi, best parameters),
+  `pilot_points.csv`. If the fit stops for another reason first,
+  `res/csv/GOOD_REGION_NOT_REACHED.txt` is written and the posterior must
+  not be used. `NFDS_GOOD_REGION="lo,hi"` skips the pilot (e.g. to reuse one).
+* The log prints, per generation, its run time and simulations per second:
+  next generation ≈ 500 / acceptance rate simulations, so the remaining run
+  time can be projected from a live job.
 * Results are reproducible for a seed whatever the number of threads: every
   simulation gets its own random stream, drawn from the master seed.
 * `NFDS_OUT=<folder>` changes the output folder (default `../data/run_<seed>`).
+* The simulation runs in the shared C core `../src_v2_c`. Both v2 models build
+  it automatically (`bash ../src_v2_c/build.sh`, needs a C compiler) when the
+  library is missing or older than its sources; `NFDS_C_SRC=<folder>` points
+  elsewhere (the image sets `/src_c`).
+* From generation 2 on, a proposal stops early once its running distance
+  reaches ε (exact: it would be rejected anyway). With only two survey months
+  (Massachusetts) this saves little; it helps data with many survey months.
 * Restart: the model state is cached as `<out>/setup_state.jld2`. Delete it
   after changing the data (a cache from an older model version is ignored).
 
@@ -230,7 +282,12 @@ PILOT=200 Rscript model.r ../data/input.csv 1        # pilot: print the achievab
 ```
 
 CPU workers = `LSB_DJOB_NUMPROC` (default 1). On Linux, BRREWABC's `tmp/` is
-placed in `/dev/shm` (RAM disk).
+placed in `/dev/shm` (RAM disk).  The good-region pilot and stopping rule are
+the same as in v2_julia (§5.1): the pilot runs in parallel with
+`parallel::mclapply`, and `abcsmc()` is called once per generation, resuming
+from the previous generations, so the final threshold can be placed inside
+the good region (`distance_threshold_min` is 0; model.r decides when to stop).
+`NFDS_N_PARTICLES` changes the particles per generation (default 500; for tests).
 
 ### 5.3 v1
 
@@ -254,6 +311,7 @@ podman run --rm -v $PWD/data:/data -e NFDS_THREADS=7 -e NFDS_MEM_MB=8000 -w /src
 | image path | content |
 |---|---|
 | `/src_v1`, `/src_r`, `/src_j` | the three model versions |
+| `/src_c` | shared C core with both libraries pre-built (`NFDS_C_SRC`) |
 | `/raw` | `raw/` (includes `seed.csv`) |
 | `/data` | mount point for `data/` |
 | `/opt/julia-depot` | pre-installed Julia packages (`JULIA_DEPOT_PATH`) |
@@ -269,6 +327,11 @@ podman run --rm -v $PWD/data:/data -e NFDS_THREADS=7 -e NFDS_MEM_MB=8000 -w /src
 | v2_julia | `data/run_v2_julia_<seed>/` | as v2_r: `res/csv/` (`all_accepted_particles.csv`, `last_accepted_particles.csv`, `thresholds.csv`, `lhs_for_first_gen.csv`); `nfdsG_*.jld2`, `nfdsHostState_*.csv.gz`, `nfdsHHist_*.csv`, `nfdsGenotypes_<date>_<seed>.csv`; plus `setup_state.jld2` |
 
 Running `model.r`/`model.jl` by hand without `NFDS_OUT` writes to `data/run_<seed>/`.
+
+Columns added on 2026-12-08 (both v2 versions): host state `nStrain` (distinct
+strains in the host) and `strainCap` (its ceiling); history `clrImm` (TRUE =
+cleared by immunity x_m); `nfdsG_*` gains `blocked` (bursts blocked by strain
+ceilings, per month) and `lambdaC` (λ_c) in `par`.
 
 The v2_julia files hold the same tables as v2_r's `.rds` files, in formats R
 can read: `.csv` / `.csv.gz` with `data.table::fread`, `.jld2` with Julia's JLD2
@@ -294,7 +357,59 @@ acceptance rate stays above the 0.1 % stopping rule. Compare posteriors across s
 
 ---
 
-## 7. Performance and memory (measured 2026-12-01)
+## 7. Performance and memory
+
+### 7.1 Shared C core (2026-12-08)
+
+The monthly simulation of both v2 models now runs in `src_v2_c/nfds_core.c`.
+Seconds per simulation, Massachusetts data (k = 800 000, 72 months), one thread:
+
+| | before (own code) | C core |
+|---|---|---|
+| v2_julia, Poisson, no co-infection | 3.8 s | **2.7 s** |
+| v2_julia, co-infection 0.5 (NB before, Pareto α 3 now) | 5.8 s | **3.1 s** |
+| v2_r | 7.3–11.7 s | **≈ 2.5 s** |
+| all new mechanisms on (α 3, x_m 0.5, coInf 0.5) | — | 2.3–2.4 s |
+
+Throughput scales 5.4× on 6 threads; peak RSS of a short ABC + export on 6
+threads 1.6 GB. What made it faster: one pass per month over the bacteria;
+genes stored sparsely per genotype; alias tables for all categorical draws;
+the vaccine factor from a small table instead of an `exp` per host; Poisson
+inversion without divisions; vectorised `exp`/`log` (accurate to 1–2 ulp) over
+blocks of 512 bacteria; strain ceilings revealed lazily (memoryless exponential,
+no `log` per host).  Calling C from Julia is not faster in itself — Julia is
+already compiled — so the gain in Julia comes from these algorithmic changes;
+R gains most because its loop was interpreted.  The core was checked with
+AddressSanitizer/UBSan on 1 200 random runs (extreme parameters, up to 4 demes
+and 8 vaccines): no errors.
+
+What it does not change: each simulated month still touches every bacterium
+(~60 million bacterium-months per run), so a run cannot get much cheaper
+without simulating fewer bacteria (a smaller k), which is a modelling decision.
+
+### 7.2 Run-time budget for a fit (30-day limit)
+
+A fit costs about
+
+    run time ≈ t_sim × (pilot simulations + Σ_generations n_particles / acceptance rate) / threads
+
+with `t_sim` ≈ 2.5–3 s per simulation per thread on Massachusetts
+(k = 800 000) — roughly proportional to k, so ≈ 5–15 s for the 2–5× larger
+next data set. Measured locally (Apple M-series, 10 threads; only to size the
+farm runs — the real fits run on the farm):
+
+| step | simulations | result |
+|---|---|---|
+| good-region pilot (once per data set) | ≈ 5 000 | region **[0.110, 0.154]** (median 0.134); ≈ 40 min on 10 threads |
+| fit, 100 particles, stopped after 26 generations | ≈ 7 000 | ε 0.41 → 0.243 in 40 min; acceptance ≈ 20 %; ε falling ≈ 1 % per generation, region not yet reached |
+
+With 500 particles the simulations per generation are 5× those above. The
+number of generations to reach the region is set by BRREWABC's
+`new_threshold_quantile` (0.9: ε falls ~1 % per generation near the end) and by
+how fast acceptance drops; watch the per-generation lines in the log and
+project: next generation ≈ 500 / acceptance rate simulations ÷ (sims/s).
+
+### 7.3 Memory and earlier fixes (measured 2026-12-01)
 
 Measured on Massachusetts data (616 isolates, k = 800 000, 72 months), Apple M-series, 24 GB.
 
@@ -354,8 +469,14 @@ Forward simulations at the 2017 point estimates
 | R test fixture (3 demes, 2 vaccines, host travel, co-infection) | 3 | 40 each (300 for one) | p = 0.19, 0.84; 0.76 with 300 repeats (KS p = 0.72) |
 | same fixture after the same-deme co-infection rule (`coInf` 0.6, all `mWithin` 0.1) | 1 | 200 | medians 0.188 / 0.189; p = 0.88 (KS p = 0.79) |
 
-The two v2 versions use different random-number generators, so individual
-runs differ; their distributions match.
+**Since 2026-12-08 both v2 versions run the same C core**, and R and Julia
+hand it identical inputs: for the same 64-bit seed the two give the same run
+(distances equal to the last digit, checked on the Massachusetts data).
+
+| check (2026-12-08) | result |
+|---|---|
+| C core with the new mechanisms off (α = ∞, x_m = 0, coInf = 0) at the 2017 values, 12 seeds | median JSD **0.181**; VT fraction m36/m72 0.111 / 0.066 (v1 0.171, 0.118 / 0.075) |
+| R vs Julia, same seed, 5 seeds | identical distances (difference ≤ 4e-16, print rounding) |
 
 ---
 
@@ -377,7 +498,12 @@ and the two v2 suites test the same behaviour: the pre-vaccine locus filter,
 the strong-locus ranking, the SC-balanced immigrant pool, exact survey-sized
 sampling per deme, vaccine coverage rules, deme regulation, the 10 × k runaway
 rule, co-infection merging hosts only when `coInf > 0` and only within a deme, and the infection
-history. The Julia suite also checks the ABC against BRREWABC's algorithm
+history.  Added 2026-12-08 in both suites: identical runs for an explicit seed,
+heavier Pareto tails → more bacteria with no offspring, `x_m` clearance (none
+at 0, everyone at 1) and its (1 − x_m) scaling of the population, `lambdaC_q`
+→ Poisson(2) quantile, the strain ceiling (never exceeded; λ_c = 0 → one
+strain per host, with blocked bursts) and, in Julia, early rejection never
+changing an acceptable run. The Julia suite also checks the ABC against BRREWABC's algorithm
 (Latin hypercube, truncated kernel, importance weights, thresholds, output
 files), reproducibility for a seed, re-used buffers and the buffer pool.
 
@@ -418,6 +544,27 @@ data.table, and every v1 and v2_r script parses.
 4. **Resolved 2026-12-01:** `.github/workflows/` now follow the per-version layout (§9).
 5. Memory is verified locally (Julia 1.13); confirm on the farm (Julia 1.11) with
    the `RSS_MB` column of the log (expected ≲ 2–3 GB with 7 threads).
+6. **2026-12-08: new mechanisms in both v2 versions** (user decisions): Pareto
+   transmission (`paretoAlpha`), immunity clearance (`x_m`), strain ceiling
+   (`lambdaC_q`, blocked arrivals), and one shared C core.  v2 output from
+   before this date is not comparable (four new parameters; `coInf` changed
+   meaning).  Points to keep in mind:
+   * `x_m` does **not** cancel against density regulation: it lowers the
+     equilibrium population to ≈ (1 − x_m)·K, and together with `migration`'s
+     (1 − m) factor it acts mostly through population size (drift), so it may
+     be only weakly identifiable from VT × SC proportions.
+   * Strain-ceiling blocking also removes bacteria, so with co-infection the
+     population settles below K.
+   * Host ages are now drawn once per host (shared by all bacteria in it);
+     before, each bacterium drew its own age even when co-infected.
+   * Farm (Linux, Julia 1.11) and the Docker build of the C core are not yet
+     verified; CI now builds the core before the tests.
+7. **2026-12-08: good-region stopping rule** (user decision; §5.1). Open
+   levers that would shorten fits but change the ABC itself (need a decision):
+   a lower `new_threshold_quantile` (BRREWABC default 0.8; model.r uses 0.9 —
+   fewer, bigger steps), and a narrower perturbation kernel (BRREWABC uses
+   sd = empirical sd; acceptance rises with smaller steps). More threads per
+   job scale almost linearly (≈ 85 MB extra memory per thread).
 
 ## AI Disclaimer
 

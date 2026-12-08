@@ -4,6 +4,7 @@ name: unit tests
 #   v2_julia  Julia, src_v2_julia/ + tests_v2_julia/   model behaviour + ABC algorithm
 #   v2_r      R,     src_v2_r/     + tests_v2_r/       model behaviour (same checks as v2_julia)
 #   v1        R,     src_v1/       + tests_v1/         technical CI of the v1 baseline
+# Both v2 jobs first build the shared C simulation core in src_v2_c/.
 # Each job checks the layout, parses every source file, runs its tests and then
 # fails if the test run changed any file in the checkout.
 
@@ -47,6 +48,9 @@ jobs:
             test "$n" -eq 1 || { echo "::error::$f must exist only in src_v2_julia/ (found $n copies)"; exit 1; }
           done
           test -f tests_v2_julia/runtests.jl || { echo "::error::tests_v2_julia/runtests.jl is missing"; exit 1; }
+          for f in nfds_core.c nfds_core.h nfds_r.c build.sh; do
+            test -f "src_v2_c/$f" || { echo "::error::src_v2_c/$f is missing"; exit 1; }
+          done
           test -d raw || { echo "::error::raw/ is missing"; exit 1; }
           echo "layout OK"
 
@@ -62,6 +66,11 @@ jobs:
         env:
           GITHUB_PAT: ${{ secrets.GITHUB_TOKEN }}
         run: julia --project=src_v2_julia -e 'using Pkg; Pkg.instantiate(); Pkg.precompile()'
+
+      # The simulation runs in the shared C core (src_v2_c/).  Build it BEFORE
+      # the working-tree snapshot, so the tests do not create files in the checkout.
+      - name: Build the shared C core
+        run: bash src_v2_c/build.sh
 
       - name: Syntax check
         run: |
@@ -146,6 +155,11 @@ jobs:
             remotes::install_github("GaelBn/BRREWABC", ref = Sys.getenv("BRREWABC_REF"),
                                     upgrade = "never")
           cat("BRREWABC ", as.character(packageVersion("BRREWABC")), "\n")
+
+      # Shared C core (src_v2_c/): needs R's headers, so it is built after R is set up,
+      # and before the working-tree snapshot.
+      - name: Build the shared C core
+        run: bash src_v2_c/build.sh
 
       - name: Parse check
         run: |

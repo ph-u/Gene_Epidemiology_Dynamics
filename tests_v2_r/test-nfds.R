@@ -156,9 +156,11 @@ test_that("mWithin moves individuals between demes", {
   expect_false(identical(a, b))
 })
 
-test_that("popRunaway rejects a run before allocating the generation", {
+test_that("popRunaway (10 x k) rejects a run", {
+  ## (2026-12-08) the rule lives in the C core (offspring total >= 10 * k).
+  ## Raising every deme's capacity 20-fold makes the first month exceed it.
   load_model()
-  swap("popRunaway", 1)
+  swap("kD", kD * 20)
   set.seed(3)
   expect_null(mn())
 })
@@ -169,7 +171,8 @@ test_that("keepGenotypes returns the summary, a genotype table and deme counts",
   load_model(); set.seed(6)
   r <- mn(keepGenotypes = TRUE)
   expect_setequal(names(r),
-                  c("ss", "genotypes", "demeCount", "hostState", "hHist", "hHistStats", "G"))
+                  c("ss", "genotypes", "demeCount", "hostState", "hHist", "hHistStats",
+                    "blocked", "G"))
   expect_equal(dim(r$ss), c(length(vtsc.lev) * nD, length(eQm.date)))
   expect_equal(nrow(r$genotypes), nrow(G0))
   expect_equal(dim(r$demeCount), c(nrow(G0), nD))
@@ -207,7 +210,8 @@ test_that("nfds_jsd ignores any parameter the model no longer takes", {
 
 test_that("nfds_jsd returns the maximum distance when the simulation fails", {
   load_model()
-  swap("popRunaway", 1)
+  swap("kD", kD * 20)
+  set.seed(3)
   expect_equal(nfds_jsd(p0(), mIg0), ncol(mIg0) * log(2))
 })
 
@@ -236,7 +240,8 @@ test_that("nfds_jsd bootstraps itself in a worker with an empty globalenv", {
      rm(list = setdiff(ls(globalenv()), c("f", "obs")), envir = globalenv())
      environment(f) <- globalenv()
      cat(f(list(propStrong = .25, fSelected = .1, wSelected = .001, migration = .02,
-                coInf = 0, %s, vSelected1 = .2, vSelected2 = .15), obs))',
+                coInf = 0, paretoAlpha = 3, x_m = .1, lambdaC_q = .5,
+                %s, vSelected1 = .2, vSelected2 = .15), obs))',
     scr, mW_str))),
     stdout = TRUE, stderr = TRUE)
   expect_false(any(grepl("could not find function|object .* not found", out)))
@@ -282,4 +287,66 @@ test_that("co-infection never puts bacteria from two demes in one host", {
   set.seed(4); r <- mn(coInf = .9, mWithin = .1, keepGenotypes = TRUE)
   expect_false(is.null(r))
   expect_true(all(tapply(r$hHist$deme, r$hHist$hID, function(z) length(unique(z))) == 1))
+})
+
+## ── Added 2026-12-08: shared C core, Pareto transmission, x_m, strain ceiling ──
+## (mirrors the matching tests in tests_v2_julia/runtests.jl)
+
+test_that("the same explicit seed gives the identical run (shared C core)", {
+  load_model()
+  th <- nfds_theta(.25, .1, .001, c(.2, .15), .02, .5,
+                    matrix(.05, nD, nD) * (1L - diag(nD)), 3, .2, .5)
+  a <- nfds_run(th, obs = mIg0, seed = c(42, 0))
+  b <- nfds_run(th, obs = mIg0, seed = c(42, 0))
+  expect_identical(a, b)
+})
+
+test_that("a heavier Pareto tail means more bacteria transmit nothing", {
+  load_model()
+  pZero <- function(a){
+    set.seed(3)
+    r <- mn(paretoAlpha = a, x_m = 0, mWithin = 0, keepGenotypes = TRUE)
+    nrow(r$hHist) / ((nGen - min(eQm$Month)) * nrow(r$hostState))
+  }
+  expect_gt(pZero(1.1), pZero(1e9) + .1)
+  expect_error(mn(paretoAlpha = 1))                  # alpha must be > 1
+})
+
+test_that("x_m: immunity clears bacteria before they transmit", {
+  load_model()
+  set.seed(4); r0 <- mn(x_m = 0,  keepGenotypes = TRUE)
+  set.seed(4); r5 <- mn(x_m = .5, keepGenotypes = TRUE)
+  expect_false(any(r0$hHist$clrImm))
+  expect_gt(mean(r5$hHist$clrImm), .2); expect_lt(mean(r5$hHist$clrImm), .95)
+  set.seed(4); expect_null(mn(x_m = 1))             # nobody transmits
+})
+
+test_that("x_m shrinks each deme to about (1 - x_m) of its share", {
+  load_model()
+  n <- vapply(1:8, function(s){
+    set.seed(s); r <- mn(x_m = .5, migration = 0, mWithin = 0, coInf = 0, keepGenotypes = TRUE)
+    if (is.null(r)) NA_real_ else nrow(r$hostState) / sum(kD) }, 0)
+  expect_equal(median(n, na.rm = TRUE), .5, tolerance = .15)
+})
+
+test_that("lambdaC_q -> lambda_c is the Poisson(2) quantile", {
+  load_model()
+  q <- seq(.01, .99, by = .07)
+  expect_equal(nfds_lambda_c(q), qpois(q, 2))
+  expect_equal(nfds_lambda_c(0), 0)
+})
+
+test_that("strain ceiling: hosts never exceed it; lambda_c = 0 allows one strain", {
+  load_model()
+  for (lq in c(0, .5, .99)) {
+    set.seed(5); r <- mn(coInf = .9, lambdaC_q = lq, keepGenotypes = TRUE)
+    expect_false(is.null(r))
+    hs <- r$hostState
+    expect_true(all(hs$nStrain <= hs$strainCap))
+    nG <- tapply(hs$geno, hs$hID, function(z) length(unique(z)))
+    expect_true(all(hs$nStrain == nG[as.character(hs$hID)]))
+    if (lq == 0) {
+      expect_true(all(hs$strainCap == 1)); expect_gt(sum(r$blocked), 0)
+    } else expect_gte(max(hs$nStrain), 2)
+  }
 })

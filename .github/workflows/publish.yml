@@ -115,6 +115,9 @@ jobs:
           docker run --rm -v "${GITHUB_WORKSPACE}:/repo:ro" -w /repo "${IMAGE}" \
             julia --project=/src_j --threads auto tests_v2_julia/runtests.jl
 
+          echo "=== Shared C core: both libraries load ==="
+          docker run --rm "${IMAGE}" bash -c 'ls -l "$NFDS_C_SRC/lib" && Rscript -e "dyn.load(file.path(Sys.getenv(\"NFDS_C_SRC\"), \"lib\", \"nfds_r.so\")); stopifnot(is.loaded(\"nfds_sim_R\")); cat(\"R core OK\n\")"'
+
           echo "=== R packages and v1 / v2_r scripts ==="
           docker run --rm "${IMAGE}" Rscript -e '
             suppressPackageStartupMessages({ library(BRREWABC); library(data.table) })

@@ -15,6 +15,16 @@
 # arg: 2
 # env (optional): NFDS_THREADS  number of threads / CPU slots   (default: LSB_DJOB_NUMPROC, else 1)
 #                 NFDS_MEM_MB   job memory limit in MB, used to cap Julia's heap
+#                 NFDS_STAGE    fit (default) | pilot   (v2 versions only, 2026-12-08)
+#                   pilot: find the GOOD REGION of distances once (one job) and write
+#                          ../data/good_region_<version>.csv (lo,hi,…);
+#                   fit:   the ABC fit; its final threshold is placed inside the
+#                          region read from that file, so ALL seeds of an array
+#                          use the SAME region.  Without the file a v2 fit stops
+#                          with an error (set NFDS_GOOD_REGION="lo,hi" to override).
+#                 NFDS_N_PARTICLES  particles per generation (default 500)
+#   A fit folder that already holds generations is RESUMED automatically, so a
+#   job killed by the queue's time limit can simply be resubmitted.
 # date: 20260824, 20261201 (multi-version dispatch)
 #
 # Container layout (see Dockerfile):
@@ -37,13 +47,28 @@ nThr="${NFDS_THREADS:-${LSB_DJOB_NUMPROC:-1}}"
 # R models take the line number and look the value up themselves).
 sEed=$(sed -n "${iDx}p" /raw/seed.csv | tr -d '[:space:]')
 [[ -n "${sEed}" ]] || { echo "run.sh: no seed on line ${iDx} of /raw/seed.csv" >&2; exit 1; }
+sTg="${NFDS_STAGE:-fit}"
 
-echo "`date`: run.sh | version=${vEr} | seed entry=${iDx} (seed ${sEed}) | threads=${nThr} | mem=${NFDS_MEM_MB:-unset} MB"
+echo "`date`: run.sh | version=${vEr} | stage=${sTg} | seed entry=${iDx} (seed ${sEed}) | threads=${nThr} | mem=${NFDS_MEM_MB:-unset} MB"
+
+##### Good region shared by all seeds of a version (v2 only) #####
+gRf="/data/good_region_${vEr}.csv"
+if [[ "${vEr}" != "v1" && "${sTg}" == "fit" && -z "${NFDS_GOOD_REGION:-}" ]]; then
+  [[ -f "${gRf}" ]] || { echo "run.sh: ${gRf} missing - run the pilot stage first (sangerHPC.sh does this)" >&2; exit 3; }
+  export NFDS_GOOD_REGION=$(awk -F, 'NR == 2 {print $1 "," $2}' "${gRf}")
+  echo "`date`: good region ${NFDS_GOOD_REGION} (from ${gRf}, shared by all seeds)"
+fi
+[[ "${sTg}" == "pilot" ]] && export PILOT=region
+# pilot jobs write to their own folder; the region file is copied to /data afterwards
+oUt() { if [[ "${sTg}" == "pilot" ]]; then echo "../data/pilot_${vEr}"; else echo "../data/run_${vEr}_${sEed}"; fi; }
+cpRegion() { [[ "${sTg}" == "pilot" ]] && cp "${NFDS_OUT}/res/csv/pilot_good_region.csv" "${gRf}" \
+               && echo "`date`: good region written to ${gRf}: $(awk -F, 'NR == 2 {print $1 "," $2}' "${gRf}")"; true; }
 
 case "${vEr}" in
 
   ##### v1 — baseline R model (src_v1, unchanged) #####
   v1)
+    [[ "${sTg}" == "fit" ]] || { echo "run.sh: v1 has no pilot stage" >&2; exit 2; }
     cd /src_v1
     export NFDS_SRC=/src_v1            # BRREWABC workers re-load the model from here
     # v1 reads the ORIGINAL data layout (column "VT", no Deme/Age), i.e.
@@ -60,14 +85,15 @@ case "${vEr}" in
   v2_r)
     cd /src_r
     export NFDS_SRC=/src_r
-    export NFDS_OUT="../data/run_v2_r_${sEed}"
+    export NFDS_OUT="$(oUt)"
     Rscript model.r ../data/input.csv "${iDx}"
+    cpRegion
     ;;
 
   ##### v2_julia — expanded model in Julia (default) #####
   v2_julia)
     cd /src_j
-    export NFDS_OUT="../data/run_v2_julia_${sEed}"
+    export NFDS_OUT="$(oUt)"
     # One BLAS thread per simulation: parallelism comes from Julia threads.
     export OPENBLAS_NUM_THREADS=1
     # Heap size hint: tell Julia's garbage collector the real memory budget
@@ -77,6 +103,7 @@ case "${vEr}" in
     [[ -n "${NFDS_MEM_MB:-}" ]] && hEap=(--heap-size-hint="$(( NFDS_MEM_MB * 6 / 10 ))M")
     # ${hEap[@]+...} expands to nothing when the array is empty (safe with set -u)
     julia --project=/src_j --threads "${nThr}" ${hEap[@]+"${hEap[@]}"} model.jl ../data/input.csv "${sEed}"
+    cpRegion
     ;;
 
   *)

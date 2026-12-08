@@ -163,8 +163,9 @@ end   # @testset "func"
     nT    = length(state.eqm_dates)
     θ_def = default_θ(nD, nV)
     nmw   = nD * (nD - 1)
-    iMW   = 5 .+ (1:nmw)                      # mWithin positions in θ
-    iVS   = 5 + nmw .+ (1:nV)                 # vSelected positions in θ
+    iMW   = N_BASE .+ (1:nmw)                 # mWithin positions in θ (N_BASE = 8)
+    iVS   = N_BASE + nmw .+ (1:nV)            # vSelected positions in θ
+    iA, iX, iL = 6, 7, 8                      # paretoAlpha, x_m, lambdaC_q
 
     @testset "build_state — dimensions" begin
         @test state.nD == 3
@@ -290,17 +291,100 @@ end   # @testset "func"
         @test !isequal(a, b)
     end
 
-    @testset "coInf = 0 Poisson vs coInf > 0 NegBin" begin
-        θ_p  = copy(θ_def);  θ_p[5]  = 0.0
-        θ_nb = copy(θ_def);  θ_nb[5] = 0.5
-        Random.seed!(1);  a = simulate(θ_p,  state)
-        Random.seed!(1);  b = simulate(θ_nb, state)
-        @test !isequal(a, b)
+    # ── Added 2026-12-08: shared C core, Pareto transmission, x_m, strain ceiling ──
+    @testset "same explicit seed gives the identical run (C core is deterministic)" begin
+        buf1 = alloc_sim_buffer(state);  buf2 = alloc_sim_buffer(state)
+        c1, d1 = sim_core!(θ_def, state, buf1; obs = true, seed = UInt64(42))
+        c2, d2 = sim_core!(θ_def, state, buf2; obs = true, seed = UInt64(42))
+        @test c1 == c2 && d1 == d2 && buf1.result == buf2.result
+    end
+
+    @testset "heavier Pareto tail (small paretoAlpha) means more bacteria transmit nothing" begin
+        # Same mean λ, but with W ~ Pareto most bacteria get a small W:
+        # P(no offspring) = E[exp(−λW)] ≥ exp(−λ) (Jensen), more so for small α.
+        # Averaged over several seeds: a very heavy tail can make a single small
+        # fixture run die out (and the fixture's host ages are not seeded).
+        function p_zero(α)
+            out = Float64[]
+            for sd in 1:8
+                θ = copy(θ_def);  θ[iA] = α;  θ[iX] = 0.0;  θ[iMW] .= 0.0
+                buf = alloc_sim_buffer(state);  rec = SimRecord(10^7)
+                Random.seed!(sd);  simulate!(θ, state, buf; rec = rec) || continue
+                months = state.n_gen - state.t_min
+                push!(out, length(rec.h_hid) / (months * length(rec.f_hid)))  # clearances per bacterium-month (≈)
+            end
+            return out
+        end
+        heavy, poisson = p_zero(1.1), p_zero(Inf)
+        @test length(heavy) >= 3 && length(poisson) >= 3
+        @test mean(heavy) > mean(poisson) + 0.1
+        @test_throws ArgumentError simulate(setindex!(copy(θ_def), 1.0, iA), state)   # α must be > 1
+    end
+
+    @testset "x_m: immunity clears bacteria before they transmit" begin
+        function hist(xm)
+            θ = copy(θ_def);  θ[iX] = xm
+            buf = alloc_sim_buffer(state);  rec = SimRecord(10^7)
+            Random.seed!(4);  ok = simulate!(θ, state, buf; rec = rec)
+            return ok, rec
+        end
+        ok0, r0 = hist(0.0);  ok5, r5 = hist(0.5)
+        @test ok0 && ok5
+        @test !any(r0.h_imm)                         # x_m = 0: never cleared by immunity
+        @test 0.2 < mean(r5.h_imm) < 0.95            # x_m = 0.5: a large share of clearances
+        ok1, _ = hist(1.0)
+        @test !ok1                                   # x_m = 1: nobody transmits, the run fails
+    end
+
+    @testset "lambdaC_q → λ_c is the Poisson(2) quantile (R qpois)" begin
+        for q in 0.01:0.07:0.99
+            @test lambda_c(q) == quantile(Poisson(2), q)
+        end
+        @test lambda_c(0.0) == 0.0
+    end
+
+    @testset "strain ceiling: hosts never exceed it; λ_c = 0 allows one strain" begin
+        function run(lq)
+            θ = copy(θ_def);  θ[5] = 0.9;  θ[iL] = lq       # coInf high: many landings
+            buf = alloc_sim_buffer(state);  rec = SimRecord()
+            Random.seed!(5);  simulate!(θ, state, buf; rec = rec) || return nothing
+            return rec
+        end
+        for lq in (0.0, 0.5, 0.99)
+            r = run(lq);  @test r !== nothing
+            r === nothing && continue
+            @test all(r.f_nstr .<= r.f_cap)                # the ceiling holds
+            @test all(r.f_cap .>= 1)
+            strains = Dict{Int64, Set{Int32}}()            # f_nstr = distinct genotypes per host
+            for i in eachindex(r.f_hid);  push!(get!(strains, r.f_hid[i], Set{Int32}()), r.f_geno[i]);  end
+            @test all(r.f_nstr[i] == length(strains[r.f_hid[i]]) for i in eachindex(r.f_hid))
+            if lq == 0.0
+                @test all(r.f_cap .== 1) && all(r.f_nstr .== 1)   # λ_c = 0: no co-infection
+                @test sum(r.blocked) > 0                          # new strains were blocked
+            else
+                @test maximum(r.f_nstr) >= 2
+            end
+        end
+    end
+
+    @testset "early rejection never changes an acceptable run" begin
+        buf = alloc_sim_buffer(state)
+        for sd in 1:6
+            θ = copy(θ_def);  θ[1] = sd / 7
+            _, full = sim_core!(θ, state, buf; obs = true, seed = UInt64(sd))
+            for eps in (full / 2, full * 1.01, Inf)
+                _, d = sim_core!(θ, state, buf; obs = true, eps = eps, seed = UInt64(sd))
+                full < eps ? (@test d == full) : (@test d >= eps)
+            end
+        end
     end
 
     @testset "each deme is regulated to its own share of k" begin
         # [= R "each deme is regulated to its own share of kappa"]
-        θ = copy(θ_def);  θ[iMW] .= 0.0;  θ[4] = 0.0
+        # coInf = 0: no landings, so no bursts are blocked by strain ceilings
+        # (blocking removes bacteria and lowers the equilibrium below K).
+        # x_m = 0: immunity clearance also lowers it, to ≈ (1 − x_m)·K_d (next test).
+        θ = copy(θ_def);  θ[iMW] .= 0.0;  θ[4] = 0.0;  θ[5] = 0.0;  θ[iX] = 0.0
         buf = alloc_sim_buffer(state);  rec = SimRecord()
         Random.seed!(7);  ok = simulate!(θ, state, buf; rec = rec)
         @test ok
@@ -308,12 +392,28 @@ end   # @testset "func"
         @test all(isapprox.(n_d ./ state.kD, 1.0; atol = 0.3))
     end
 
+    @testset "immunity clearance x_m shrinks each deme to ≈ (1 − x_m) of its share" begin
+        # E[N(t+1)] = (1 − x_m)·(1 − m)·K_d·mean(F·V): the density term K_d/N_d
+        # cancels N but not (1 − x_m), so the equilibrium scales with (1 − x_m).
+        θ = copy(θ_def);  θ[iMW] .= 0.0;  θ[4] = 0.0;  θ[5] = 0.0;  θ[iX] = 0.5
+        ratios = Float64[]
+        for sd in 1:8
+            buf = alloc_sim_buffer(state);  rec = SimRecord(1)
+            Random.seed!(sd);  simulate!(θ, state, buf; rec = rec) || continue
+            push!(ratios, length(rec.f_hid) / sum(state.kD))
+        end
+        @test length(ratios) >= 5
+        @test isapprox(median(ratios), 0.5; atol = 0.15)
+    end
+
     @testset "popRunaway (10 × k) rejects a run" begin
         # [= R "popRunaway rejects a run"]: carrying capacity per deme raised to
         # 20 × k, so the first month's offspring already exceed 10 × k.
+        # x_m = 0: every bacterium may transmit (with x_m > 0 fewer offspring are drawn)
         s0 = deepcopy(state);  s0.kD .*= 20
+        θ = copy(θ_def);  θ[iX] = 0.0
         Random.seed!(3)
-        @test isnothing(simulate(θ_def, s0))
+        @test isnothing(simulate(θ, s0))
     end
 
     @testset "population cap holds with and without co-infection" begin
@@ -330,10 +430,10 @@ end   # @testset "func"
         p, nb = sizes(0.0), sizes(0.9)
         @test length(p) >= 10 && length(nb) >= 10
         @test all(p .< 11) && all(nb .< 11)            # never above 10 × k + immigrants
-        @test abs(median(p) - median(nb)) < 0.5        # co-infection does not shift the size
+        @test abs(median(p) - median(nb)) < 0.5        # blocking shifts the size only a little
     end
 
-    @testset "co-infection merges hosts across genotypes only when coInf > 0" begin
+    @testset "co-infection puts several genotypes in a host only when coInf > 0" begin
         # [= R test-nfds "co-infection merges hosts across genotypes only when coInf > 0"]
         function max_geno_per_host(ci)
             θ = copy(θ_def);  θ[5] = ci;  θ[iMW] .= 0.0
@@ -403,8 +503,9 @@ end   # @testset "func"
 
     @testset "abc_distance — worst value when the run fails" begin
         s0 = deepcopy(state);  s0.kD .*= 20
+        θ = copy(θ_def);  θ[iX] = 0.0
         Random.seed!(3)
-        @test abc_distance(θ_def, s0) == nT * log(2)
+        @test abc_distance(θ, s0) == nT * log(2)
     end
 
     @testset "re-used buffers do not leak state between simulations" begin
@@ -456,8 +557,9 @@ end   # @testset "nfds"
     @testset "param_names and prior_bounds match the v2-R prior" begin
         nD, nV = 3, 2
         pn = param_names(nD, nV)
-        @test length(pn) == 5 + nD*(nD-1) + nV
-        @test pn[1:5] == ["propStrong", "fSelected", "wSelected", "migration", "coInf"]
+        @test length(pn) == 8 + nD*(nD-1) + nV
+        @test pn[1:8] == ["propStrong", "fSelected", "wSelected", "migration", "coInf",
+                          "paretoAlpha", "x_m", "lambdaC_q"]
         for d1 in 1:nD, d2 in 1:nD
             d1 == d2 || @test "mWithin_$(d1)_$(d2)" ∈ pn
         end
@@ -465,7 +567,8 @@ end   # @testset "nfds"
         lo, hi = prior_bounds(nD, nV)
         @test (lo[2], hi[2]) == (1e-6, 0.22)        # fSelected
         @test (lo[3], hi[3]) == (1e-6, 0.15)        # wSelected
-        @test all(lo[[1; 4:end]] .== 0) && all(hi[[1; 4:end]] .== 1)
+        @test (lo[6], hi[6]) == (1.05, 5.0)          # paretoAlpha
+        @test all(lo[[1; 4; 5; 7:end]] .== 0) && all(hi[[1; 4; 5; 7:end]] .== 1)
     end
 
     @testset "sample_prior stays inside the prior" begin
@@ -566,6 +669,12 @@ end   # @testset "nfds"
             @test isfile(joinpath(out, "nfdsHHist_$sP.csv"))
             @test isfile(joinpath(out, "nfdsHostState_$sP.csv.gz"))
         end
+        sP = first(unique(gt.seed))                                   # new columns (2026-12-08)
+        @test "clrImm" ∈ names(CSV.read(joinpath(out, "nfdsHHist_$sP.csv"), DataFrame))
+        hs = CSV.read(joinpath(out, "nfdsHostState_$sP.csv.gz"), DataFrame)
+        @test all(["nStrain", "strainCap"] .∈ Ref(names(hs))) && all(hs.nStrain .<= hs.strainCap)
+        g  = JLD2.load(joinpath(out, "nfdsG_$sP.jld2"))
+        @test haskey(g, "blocked") && "lambdaC" ∈ names(g["par"])
         rm(out; recursive = true);  rm(dir; recursive = true)
     end
 
@@ -580,6 +689,84 @@ end   # @testset "nfds"
         end
         @test a.dist1[a.gen .== 1] == b.dist1[b.gen .== 1]     # same LHS and per-simulation seeds
         rm(dir; recursive = true)
+    end
+
+    # ── Added 2026-12-08: good-region pilot and stopping rule ──────────────────
+    @testset "pilot_good_region returns an ordered region and writes its files" begin
+        dir   = make_fixture();  state = fixture_state(dir);  out = mktempdir()
+        g = redirect_stdout(devnull) do
+            pilot_good_region(state, 1; n0 = 40, n_pre = 10, n_round = 10, reps_score = 2,
+                              max_rounds = 3, n_cand = 2, cand_reps = 3, n_reps = 8, csv_dir = out)
+        end
+        @test 0 <= g.lo <= g.hi <= length(state.eqm_dates) * log(2)
+        @test length(g.reps) == 8 && g.lo ≈ quantile(g.reps, 0.05) && g.hi ≈ quantile(g.reps, 0.95)
+        @test isfile(joinpath(out, "pilot_good_region.csv")) && isfile(joinpath(out, "pilot_points.csv"))
+        rm(out; recursive = true);  rm(dir; recursive = true)
+    end
+
+    @testset "with a good region the final ε is clamped inside it and the fit stops there" begin
+        dir = make_fixture();  state = fixture_state(dir)
+        for (region, final) in (((5.0, 10.0), 5.0),       # next ε below lo  → raised to lo
+                                ((0.0, 10.0), nothing))   # next ε inside     → used as is
+            out = mktempdir()
+            acc = redirect_stdout(devnull) do
+                run_abc_smc(state, 2; n_particles = 10, max_gen = 20, eps_min = 0.0,
+                            out_dir = out, good_region = region)
+            end
+            thr = CSV.read(joinpath(out, "res", "csv", "thresholds.csv"), DataFrame)
+            @test nrow(thr) == 1 && maximum(acc.gen) == 2            # one final generation, then stop
+            @test region[1] <= thr.dist1[end] <= region[2]
+            final === nothing || @test thr.dist1[end] == final
+            @test !isfile(joinpath(out, "res", "csv", "GOOD_REGION_NOT_REACHED.txt"))
+            rm(out; recursive = true)
+        end
+        out = mktempdir()                                    # unreachable region → flagged
+        redirect_stdout(devnull) do
+            run_abc_smc(state, 2; n_particles = 10, max_gen = 2, eps_min = 0.0,
+                        out_dir = out, good_region = (0.0, 1e-9))
+        end
+        @test isfile(joinpath(out, "res", "csv", "GOOD_REGION_NOT_REACHED.txt"))
+        rm(out; recursive = true);  rm(dir; recursive = true)
+    end
+
+    @testset "resume: a cut-off fit continues; a finished fit is left alone" begin
+        dir = make_fixture();  state = fixture_state(dir);  out = mktempdir()
+        csv = joinpath(out, "res", "csv");  region = (0.0, 0.25)
+        full = redirect_stdout(devnull) do
+            run_abc_smc(state, 4; n_particles = 10, max_gen = 30, eps_min = 0.0,
+                        out_dir = out, good_region = region)
+        end
+        last = maximum(full.gen)
+        @test last >= 2
+        # finished fit: resume returns it unchanged
+        again = redirect_stdout(devnull) do
+            run_abc_smc(state, 4; n_particles = 10, out_dir = out, good_region = region, resume = true)
+        end
+        @test again == full
+        if last >= 3
+            # cut the files back to generation last − 1 and resume
+            CSV.write(joinpath(csv, "all_accepted_particles.csv"), full[full.gen .<= last - 1, :])
+            thr = CSV.read(joinpath(csv, "thresholds.csv"), DataFrame)
+            CSV.write(joinpath(csv, "thresholds.csv"), thr[thr.gen .<= last - 1, :])
+            res = redirect_stdout(devnull) do
+                run_abc_smc(state, 4; n_particles = 10, max_gen = 30, eps_min = 0.0,
+                            out_dir = out, good_region = region, resume = true)
+            end
+            @test res[res.gen .<= last - 1, :] == full[full.gen .<= last - 1, :]   # history kept
+            thr2 = CSV.read(joinpath(csv, "thresholds.csv"), DataFrame)
+            @test region[1] <= thr2.dist1[end] <= region[2]                        # ends in the region
+        end
+        rm(out; recursive = true);  rm(dir; recursive = true)
+    end
+
+    @testset "good_region_for_fit reuses an earlier pilot's file" begin
+        dir = make_fixture();  state = fixture_state(dir);  out = mktempdir()
+        CSV.write(joinpath(out, "pilot_good_region.csv"), DataFrame(lo = 0.1, hi = 0.2))
+        gr = redirect_stdout(devnull) do
+            good_region_for_fit(state, 1; runner = nothing, csv_dir = out)
+        end
+        @test gr == (0.1, 0.2)
+        rm(out; recursive = true);  rm(dir; recursive = true)
     end
 
     @testset "pilot mode returns one distance per prior draw" begin

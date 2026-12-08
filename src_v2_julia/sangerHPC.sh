@@ -6,13 +6,20 @@
 #       version   = v2_julia (default) | v2_r | v1
 #       threads   = CPU slots per job          (default: 7 for v2_julia, 20 for R)
 #       memory_MB = LSF memory limit per job   (default: 8000 for v2_julia, 12000 for R)
-#       queue     = LSF queue                  (default: week for v2_julia, basement for R)
+#       queue     = LSF queue                  (default: basement for every version)
 #     examples:
 #       bash sangerHPC.sh                     # latest model, Julia, defaults
 #       bash sangerHPC.sh v2_r                # expanded R model
 #       bash sangerHPC.sh v1                  # baseline R model (benchmark)
 #       bash sangerHPC.sh v2_julia 10 12000   # Julia with 10 threads, 12 GB
-# out: one LSF array job (sC.sh is the filled-in copy of sangerHPC_child.sh)
+# out: v2 versions: ONE pilot job (sP.sh) that finds the good region of distances
+#      once and writes ../data/good_region_<version>.csv, then ONE LSF array job
+#      (sC.sh, one ABC fit per seed in seed.csv) that waits for the pilot
+#      (bsub -w "done(…)") and uses that SAME region in every fit.
+#      v1: the array job only.  Both are filled-in copies of sangerHPC_child.sh.
+#      An existing ../data/good_region_<version>.csv is reused (no pilot job);
+#      NFDS_REPILOT=1 forces a new pilot (e.g. after changing the data).
+#      Fits resume automatically, so after a queue time-out just run this again.
 # arg: 0-4
 # date: 20260702, 20260824, 20261201 (version selection)
 #
@@ -29,7 +36,7 @@ PATH="/software/isg/private/wrappers/apptainer/1.4.0:$PATH"
 ##### Arguments #####
 vEr="${1:-v2_julia}"
 case "${vEr}" in
-  v2_julia) dThr=7;  dMem=8000;  dQue=week ;;
+  v2_julia) dThr=7;  dMem=8000;  dQue=basement ;;   # basement: long fits (30-day budget)
   v2_r|v1)  dThr=20; dMem=12000; dQue=basement ;;
   *) echo "sangerHPC.sh: unknown version '${vEr}' (use v1 | v2_r | v2_julia)" >&2; exit 2 ;;
 esac
@@ -43,19 +50,46 @@ mkdir -p ../data
 apptainer pull docker://ghcr.io/ph-u/gene_epidemiology_dynamics:latest
 
 ##### Fill in the job template #####
-# Placeholders in sangerHPC_child.sh:  vEr (version)  tHs (threads)
-#                                      mEm (memory)   qUe (queue)   mAx (array size)
+# Placeholders in sangerHPC_child.sh:  vEr (version)  tHs (threads)  mEm (memory)
+#   qUe (queue)  jNm (job name)  sTg (stage: pilot | fit)  #wDp (wait-for-pilot line)
 fIll=(-e "s/vEr/${vEr}/g" -e "s/tHs/${tHs}/g" -e "s/mEm/${mEm}/g" -e "s/qUe/${qUe}/g")
 
+##### Good region: one pilot for all seeds (v2 versions) #####
+gRf="../data/good_region_${vEr}.csv"
+pIlot=0
+if [[ "${vEr}" != "v1" ]]; then
+  if [[ -f "${gRf}" && "${NFDS_REPILOT:-0}" != "1" ]]; then
+    echo "`date`: reusing ${gRf} (NFDS_REPILOT=1 to recompute)"
+  else
+    rm -f "${gRf}"; pIlot=1
+  fi
+fi
+pNm="gdyP-${vEr}-$$"                      # unique pilot job name (dependency target)
+
 if [[ $USER != "ubuntu" ]];then
-  ##### Sanger farm (LSF): one array element per line of seed.csv #####
-  sed "${fIll[@]}" -e "s/mAx/$(( `wc -l < ../upload/seed.csv` ))/" sangerHPC_child.sh > sC.sh
+  ##### Sanger farm (LSF) #####
+  if (( pIlot )); then
+    sed "${fIll[@]}" -e "s/jNm/${pNm}/" -e "s/sTg/pilot/" -e "s/^#wDp//" sangerHPC_child.sh > sP.sh
+    bsub < sP.sh
+    dEp="#BSUB -w \"done(${pNm})\""      # fits start only after the pilot succeeded
+  else
+    dEp=""
+  fi
+  ##### one array element per line of seed.csv #####
+  sed "${fIll[@]}" -e "s/jNm/gdy-${vEr}[1-$(( `wc -l < ../upload/seed.csv` ))]/" -e "s/sTg/fit/" \
+      -e "s|^#wDp|${dEp}|" sangerHPC_child.sh > sC.sh
   bsub < sC.sh
 else
-  ##### OpenStack VM (no LSF): run seeds locally, lIm at a time #####
+  ##### OpenStack VM (no LSF): pilot first, then seeds locally, lIm at a time #####
+  if (( pIlot )); then
+    sed "${fIll[@]}" -e "s/jNm/${pNm}/" -e "s/sTg/pilot/" -e "s/^#wDp//" -e "s/LSB_JOBINDEX/1/" \
+        sangerHPC_child.sh > sP.sh
+    bash sP.sh 1 1> ../work/pj01-${vEr}-pilot.txt || { echo "pilot failed" >&2; exit 1; }
+  fi
   # ${LSB_JOBINDEX} -> ${1}, so "bash sC.sh i" runs seed entry i.
   lIm=2
-  sed "${fIll[@]}" -e "s/LSB_JOBINDEX/1/" sangerHPC_child.sh > sC.sh
+  sed "${fIll[@]}" -e "s/jNm/gdy-${vEr}/" -e "s/sTg/fit/" -e "s/^#wDp//" -e "s/LSB_JOBINDEX/1/" \
+      sangerHPC_child.sh > sC.sh
   i0=`wc -l < ../data/seed.csv`
   for i in `seq 1 ${i0}`;do
     while (( $(jobs -rp | wc -l) >= lIm ));do

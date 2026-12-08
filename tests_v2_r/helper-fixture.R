@@ -83,7 +83,8 @@ stub_abcsmc <- function(model_list, prior_dist, ss_obs, ...) {
          list(gen        = c(1, 1),
               propStrong = c(.20, .30),  fSelected  = c(.10, .12),
               wSelected  = c(.001,.002), migration  = c(.02, .03),
-              coInf      = c(0,   .05)),
+              coInf      = c(0,   .05),
+              paretoAlpha = c(2, 3),     x_m = c(.1, .2),  lambdaC_q = c(.3, .6)),
          mW_vals,
          list(vSelected1 = c(.10, .15),  vSelected2 = c(.08, .12)))),
        thresholds = c(1, .5))
@@ -93,18 +94,24 @@ stub_abcsmc <- function(model_list, prior_dist, ss_obs, ...) {
 ## FIX B2: m.nfds() expects mWithin as an nD x nD matrix. mn() accepts a scalar
 ## for convenience and converts it: scalar s -> s * off-diagonal matrix. An actual
 ## matrix passes through unchanged, so mn(mWithin = matrix(...)) also works.
+## (2026-12-08) new parameters paretoAlpha, x_m, lambdaC_q.  Defaults keep the
+## older tests' meaning: Poisson-like transmission (large alpha), no immunity
+## clearance, and a generous strain ceiling.
 mn <- function(propStrong = .25, fSelected = .1, wSelected = .001, vSel = c(.2, .15),
-               migration = .02, coInf = 0, mWithin = .05, ...)
+               migration = .02, coInf = 0, mWithin = .05,
+               paretoAlpha = 1e9, x_m = 0, lambdaC_q = .5, ...)
   m.nfds(propStrong, fSelected, wSelected, vSel, migration, coInf,
          if (is.matrix(mWithin)) mWithin
-         else matrix(mWithin, nD, nD) * (1L - diag(nD)), ...)
+         else matrix(mWithin, nD, nD) * (1L - diag(nD)),
+         paretoAlpha, x_m, lambdaC_q, ...)
 
 ## FIX B3: nfds_jsd() assembles the mWithin matrix from named parameters
 ## mWithin_d1_d2. p0() now emits one entry per directed deme pair.
 ## migration and all mWithin pairs default to 0: mixing noise would swamp
 ## the weak vaccine signals tested by nfds-suite tests (L6 fix).
 p0 <- function(...) modifyList(
-  c(list(propStrong = .25, fSelected = .1, wSelected = .001, migration = 0, coInf = 0),
+  c(list(propStrong = .25, fSelected = .1, wSelected = .001, migration = 0, coInf = 0,
+         paretoAlpha = 1e9, x_m = 0, lambdaC_q = .5),
     setNames(as.list(rep(0, nD * (nD - 1))),
              unlist(lapply(seq_len(nD), function(d1)
                paste0("mWithin_", d1, "_", seq_len(nD)[seq_len(nD) != d1])))),

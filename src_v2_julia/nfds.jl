@@ -22,16 +22,23 @@
 #   A. Count every genotype in every deme (sub-population / site).
 #   B. NFDS fitness: a gene that is RARER now than before the vaccine gives its
 #      carriers an advantage, so gene frequencies are pulled back to their
-#      pre-vaccine values.  (A matrix product — see "★" below.)
-#   C. Each bacterium gets a host of a random age (ages taken from the data).
+#      pre-vaccine values.
+#   C. Every host gets an age drawn from its deme's observed age distribution.
 #   D. Vaccine pressure: vaccine-type bacteria in vaccinated hosts reproduce less.
-#   E. Offspring numbers are random (Poisson, or Negative-Binomial if coInf > 0).
-#   F. Offspring of one parent share a new host; with coInf > 0 some hosts are
-#      also shared by offspring of two different parents of the SAME deme
-#      (co-infection).  A host therefore never holds bacteria from two demes.
+#   E. Each bacterium is first cleared by immunity with probability x_m; if not,
+#      its offspring number is Poisson(λ·W) with W ~ Pareto (mean 1): heavy-
+#      tailed transmission (a few bacteria "super-spread").
+#   F. Each parent's offspring travel as one burst into one host.  With
+#      coInf > 0 a burst may land in a host already infected this month in the
+#      same deme (co-infection).  Every host has a strain ceiling
+#      C = 1 + floor(Exponential(mean λ_c)); a NEW strain arriving at a full
+#      host is blocked and lost.  A host never holds bacteria from two demes.
 #   G. Hosts may travel between demes; outside bacteria immigrate.
 #   H. In survey months, draw as many bacteria as were sequenced in the real
 #      survey and count them by (vaccine type × sequence cluster × deme).
+# Steps A–H run in the shared C core src_v2_c/nfds_core.c (since 2026-12-08),
+# which the R model uses too.  This file prepares the data (build_state) and
+# calls the core (simulate!, abc_distance!).
 # The ABC (model.jl) compares these counts with the real survey using the
 # Jensen–Shannon divergence and searches for parameters that make them close.
 
@@ -39,11 +46,11 @@
 # skip re-loading it.  joinpath(@__DIR__, ...) works from any working directory.
 @isdefined(jsd) || include(joinpath(@__DIR__, "func.jl"))
 
-using CSV, DataFrames, Distributions, StatsBase, JLD2
-using LinearAlgebra: mul!
+using CSV, DataFrames, JLD2          # (random draws now happen in the C core)
 using Statistics: mean, median
 using Random
 using Printf: @printf
+using Libdl
 
 # ─── Data structure ────────────────────────────────────────────────────────────
 
@@ -310,7 +317,8 @@ load_state(path::String) = jldopen(f -> haskey(f, STATE_KEY) ? f[STATE_KEY] : no
 
 # ─── Parameters ───────────────────────────────────────────────────────────────
 # θ uses EXACTLY the units of the v2-R prior (src_v2_r/model.r), so a Julia
-# posterior and an R posterior can be compared column by column:
+# posterior and an R posterior can be compared column by column.  The C core
+# (src_v2_c/nfds_core.c) converts them to model units.
 #
 #  Idx  Name            prior (= R)       used in the simulation as
 #  ───  ──────────────  ────────────────  ────────────────────────────────────
@@ -318,31 +326,135 @@ load_state(path::String) = jldopen(f -> haskey(f, STATE_KEY) ? f[STATE_KEY] : no
 #   2   fSelected       U(1e-6, 0.22)     log1p(fSelected)  (strong loci)
 #   3   wSelected       U(1e-6, 0.15)     log1p(wSelected)  (weak loci)
 #   4   migration       U(0, 1)           × 0.2  immigration per month
-#   5   coInf           U(0, 1)           NegBin overdispersion (0 = Poisson)
-#   6…  mWithin_d1_d2   U(0, 1)           × 0.1  host travel d1 → d2 per month
+#   5   coInf           U(0, 1)           a burst lands in an occupied host with
+#                                         probability coInf / (1 + coInf)
+#   6   paretoAlpha     U(1.05, 5)        Pareto shape of the transmission weight W
+#                                         (offspring ~ Poisson(λ·W), E[W] = 1)
+#   7   x_m             U(0, 1)           probability a bacterium is cleared by
+#                                         immunity before it transmits
+#   8   lambdaC_q       U(0, 1)           λ_c = Poisson(2)-quantile(lambdaC_q):
+#                                         mean of the host strain-ceiling excess.
+#                                         Each host holds at most C = 1 + floor(X)
+#                                         strains, X ~ Exponential(mean λ_c); a new
+#                                         strain arriving at a full host is blocked.
+#                                         Few, host-specific co-colonising strains:
+#                                         https://doi.org/10.1128/jcm.00157-11
+#                                         https://doi.org/10.1038/s41564-022-01238-1
+#   9…  mWithin_d1_d2   U(0, 1)           × 0.1  host travel d1 → d2 per month
 #   …   vSelected1..V   U(0, 1)           × 0.5  vaccine efficacy
 
 """Ordered parameter names for nD demes and nV vaccines (= R prior_dist order)."""
 function param_names(nD::Int, nV::Int)
-    base = ["propStrong", "fSelected", "wSelected", "migration", "coInf"]
+    base = ["propStrong", "fSelected", "wSelected", "migration", "coInf",
+            "paretoAlpha", "x_m", "lambdaC_q"]
     mw   = ["mWithin_$(d1)_$(d2)" for d1 in 1:nD for d2 in 1:nD if d1 ≠ d2]
     vs   = ["vSelected$v" for v in 1:nV]
     return [base; mw; vs]
 end
 
+"""Number of fixed (non-deme, non-vaccine) parameters at the start of θ."""
+const N_BASE = 8
+
 """Lower and upper bound of the uniform prior of each parameter (= R model.r)."""
 function prior_bounds(nD::Int, nV::Int)
-    n  = 5 + nD * (nD - 1) + nV
+    n  = N_BASE + nD * (nD - 1) + nV
     lo = zeros(n);  hi = ones(n)
     lo[2] = 1e-6;  hi[2] = 0.22         # fSelected
     lo[3] = 1e-6;  hi[3] = 0.15         # wSelected
+    lo[6] = 1.05;  hi[6] = 5.0          # paretoAlpha (must be > 1 for a finite mean)
     return lo, hi
 end
 
+"""λ_c (mean strain-ceiling excess) for an auxiliary value lambdaC_q (= C core)."""
+lambda_c(q::Real) = ccall(core_fn(:nfds_lambda_c), Float64, (Float64,), q)
+
+# ─── The shared C core (src_v2_c/) ────────────────────────────────────────────
+# The monthly simulation lives in ONE C file shared with the R model:
+#   src_v2_c/nfds_core.c   model + random numbers (read it for the biology)
+#   src_v2_c/nfds_core.h   the interface (struct nfds_data, nfds_simulate)
+# Julia calls it with ccall; R calls the same code through .Call.  Same seed →
+# same random numbers → identical results in R and Julia.
+#
+# Where the library is looked for:
+#   ENV["NFDS_C_SRC"]  (the Docker image sets /src_c), else ../src_v2_c next to
+#   this file.  If lib/libnfds.<so|dylib> is missing or older than the C
+#   sources, it is (re)built with build.sh (needs a C compiler).
+
+const NFDS_C_SRC = get(ENV, "NFDS_C_SRC", normpath(joinpath(@__DIR__, "..", "src_v2_c")))
+const NFDS_LIB   = joinpath(NFDS_C_SRC, "lib", "libnfds." * Libdl.dlext)
+
+"""Build the C library if it is missing or older than its sources; return its path."""
+function ensure_core_lib()
+    srcs  = filter(isfile, joinpath.(NFDS_C_SRC, ["nfds_core.c", "nfds_core.h"]))
+    stale = !isfile(NFDS_LIB) || (!isempty(srcs) && maximum(mtime.(srcs)) > mtime(NFDS_LIB))
+    if stale
+        isfile(joinpath(NFDS_C_SRC, "build.sh")) ||
+            error("C core not found: $NFDS_LIB (set NFDS_C_SRC to the src_v2_c folder)")
+        println("Building the C simulation core in $NFDS_C_SRC …")
+        run(`bash $(joinpath(NFDS_C_SRC, "build.sh"))`)
+    end
+    return NFDS_LIB
+end
+
+# Function pointers into the library, looked up once (dlsym) and cached.
+const _CORE_HANDLE = Ref{Ptr{Cvoid}}(C_NULL)
+const _CORE_FNS    = Dict{Symbol, Ptr{Cvoid}}()
+const _CORE_LOCK   = ReentrantLock()
+function core_fn(name::Symbol)
+    lock(_CORE_LOCK) do
+        get!(_CORE_FNS, name) do
+            _CORE_HANDLE[] == C_NULL && (_CORE_HANDLE[] = Libdl.dlopen(ensure_core_lib()))
+            Libdl.dlsym(_CORE_HANDLE[], name)
+        end
+    end
+end
+
+"""
+Julia mirror of the C struct `nfds_data` (src_v2_c/nfds_core.h).  The field
+ORDER and TYPES must match the C struct exactly (18 pointers, 1 Float64,
+10 Int32) because C reads it as raw memory.
+"""
+struct CData
+    eqm_dates::Ptr{Int32};  nobs::Ptr{Int32};    G0::Ptr{Float64};     eqm_pre::Ptr{Float64}
+    sel_rank ::Ptr{Int32};  VT::Ptr{Float64};    vstart::Ptr{Float64}; a_coh::Ptr{Float64}
+    u_pt     ::Ptr{Float64}; a_lev::Ptr{Float64}; a_prob::Ptr{Float64}; kD::Ptr{Float64}
+    n_init   ::Ptr{Int32};  pre_off::Ptr{Int32}; pre_gen::Ptr{Int32};  mP0::Ptr{Float64}
+    dProp    ::Ptr{Float64}; class_idx::Ptr{Int32}
+    k        ::Float64
+    nG::Int32; nL::Int32; nD::Int32; nV::Int32; nC::Int32; nA::Int32; nT::Int32
+    t_min::Int32; n_gen::Int32; mean_std::Int32
+end
+
+"""
+The ModelState converted to the C core's layout: 0-based Int32 indices,
+column-major Float64 matrices.  `arrays` keeps every array alive (the GC must
+not move or free them while C holds their addresses); `cdata` holds the
+pointers.  Built once per SimBuffer.
+"""
+struct CoreInput
+    arrays::Vector{Any}
+    cdata ::Base.RefValue{CData}
+end
+
+function CoreInput(s::ModelState)
+    i32(x) = Int32.(x)
+    pre_off = Int32[0; cumsum(length.(s.tag_pre))]
+    A = Any[i32(s.eqm_dates), i32(s.nObs), Float64.(s.G0), Float64.(s.eqm_pre),
+            i32(s.sel_rank .- 1), Float64.(s.VTmat), Float64.(s.vstart), Float64.(s.a_coh),
+            Float64.(s.u_pt), Float64.(s.a_lev), Float64.(s.a_prob), Float64.(s.kD),
+            i32(s.n_init), pre_off, i32(reduce(vcat, s.tag_pre) .- 1), Float64.(s.mP0),
+            Float64.(s.dProp), i32(s.class_idx .- 1)]
+    p = [pointer(a) for a in A]
+    cd = CData(p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11], p[12],
+               p[13], p[14], p[15], p[16], p[17], p[18], Float64(s.k),
+               s.nG, s.nL, s.nD, s.nV, s.n_class, length(s.a_lev), length(s.eqm_dates),
+               s.t_min, s.n_gen, 0)
+    return CoreInput(A, Ref(cd))
+end
+
 # ─── Forward simulation: convenience wrappers ────────────────────────────────
-# simulate!() below is the only implementation.  These wrappers build a fresh
-# SimBuffer per call — fine for tests and interactive use, NOT for the ABC loop
-# (model.jl re-uses buffers through a BufferPool).
+# These build a fresh SimBuffer per call — fine for tests and interactive use;
+# model.jl re-uses buffers through a BufferPool.
 
 """
 Simulate one run for parameter vector θ (prior units, see table above).
@@ -355,98 +467,35 @@ function simulate(θ::AbstractVector{<:Real}, s::ModelState)
 end
 
 """Run one simulation for θ and return its distance to the data (see abc_distance!)."""
-abc_distance(θ::AbstractVector{<:Real}, s::ModelState) =
-    abc_distance!(θ, s, alloc_sim_buffer(s))
+abc_distance(θ::AbstractVector{<:Real}, s::ModelState; eps::Real = Inf) =
+    abc_distance!(θ, s, alloc_sim_buffer(s); eps = eps)
 
-# ─── Scratch space for one simulation: SimBuffer ─────────────────────────────
-#
-# Analogy: a SimBuffer is a workbench.  Instead of buying new tools (allocating
-# arrays) every simulated month, each worker gets one workbench and re-uses it
-# for every simulation.  That keeps memory flat and predictable.
-#
-# Capacity.  R rejects a month whose offspring total reaches popRunaway = 10 × k,
-# and immigration then adds at most round(k) bacteria (a Binomial(round(k), p)
-# draw).  So the population can never exceed 11 × k, and every per-bacterium
-# vector is sized for that.  For the Massachusetts data (k = 800 000) that is
-# 8.8 million slots ≈ 0.5 GB of ADDRESS space per buffer, but the operating
-# system only gives a page real memory when it is first written, and a typical
-# run only ever touches ~1–2 × k slots (~0.1 GB).  The peak memory therefore
-# stays close to what is actually simulated.
-#
-# Index-like vectors (genotype number, deme number, scratch positions) are
-# Int32 (4 bytes, holds values up to ~2.1 billion).  Host IDs are Int64
-# because they keep counting up for the whole run.
+# ─── Per-simulation workspace: SimBuffer ─────────────────────────────────────
+# Since the C core (2026-12-08) the big per-bacterium arrays live inside the C
+# call (malloc'ed per run; the OS only maps touched pages).  A SimBuffer now
+# holds the small, re-usable pieces: the C input view of the data, the
+# simulated statistic and the observed statistic as Float64.
 
 mutable struct SimBuffer
-    # Fixed-shape matrices — same shape every call.
-    cnt      ::Matrix{Float64}   # nG × nD  genotype counts per deme (Float64 for fast BLAS)
-    freq     ::Matrix{Float64}   # nD × nL  gene frequencies per deme
-    adj      ::Matrix{Float64}   # nD × nL  (equilibrium − current) × selection coefficient
-    nfds_fit ::Matrix{Float64}   # nG × nD  NFDS fitness per genotype and deme
-    result   ::Matrix{Int}       # nC*nD × nT  simulated summary statistic
-    result_f ::Matrix{Float64}   # Float64 copy of result for the JSD
+    core     ::CoreInput         # the data in the C core's layout
+    result   ::Matrix{Int32}     # nC*nD × nT  simulated summary statistic (written by C)
     mIg0_f   ::Matrix{Float64}   # Float64 copy of the observed statistic (constant)
-    sEl      ::Vector{Float64}   # nL  per-locus selection coefficient
-    mW       ::Matrix{Float64}   # nD × nD  host travel probabilities
-
-    # Pre-computed running totals (CDFs) for drawing random categories with a
-    # single binary search.
-    age_cdf  ::Matrix{Float64}   # nA × nD  host age per deme
-    dProp_cdf::Vector{Float64}   # nD       immigrant destination deme
-    mP0_cdf  ::Matrix{Float64}   # nG × nD  immigrant genotype per deme
-
-    # Per-bacterium vectors (capacity max_n; the live part is 1:n).
-    # gen/dem/hid and new_gen/new_dem/new_hid are swapped each month instead
-    # of allocating new arrays.
-    gen      ::Vector{Int32}     # genotype of each bacterium
-    dem      ::Vector{Int32}     # deme of each bacterium
-    hid      ::Vector{Int64}     # host (person) ID of each bacterium
-    new_gen  ::Vector{Int32}
-    new_dem  ::Vector{Int32}
-    new_hid  ::Vector{Int64}
-    h_age    ::Vector{Float64}   # host age this month
-    λ        ::Vector{Float64}   # expected offspring
-    offspring::Vector{Int}       # offspring drawn (Int64: an extreme draw can exceed Int32)
-    scr1     ::Vector{Int32}     # scratch: permutation / host deme / index lists
-    scr2     ::Vector{Int32}     # scratch: forwarding table / new host deme / host counts
-
-    max_n    ::Int
+    θ64      ::Vector{Float64}   # θ as a contiguous Float64 vector for C
 end
 
-"""
-Allocate one SimBuffer for the given ModelState.
-One buffer is needed per simultaneously running simulation.
-"""
+"""Allocate one SimBuffer for the given ModelState (one per concurrent simulation)."""
 function alloc_sim_buffer(s::ModelState)
-    max_n = floor(Int, 10 * s.k) + round(Int, s.k) + 1     # see "Capacity" above
-    nT    = length(s.eqm_dates)
-    nR    = s.n_class * s.nD
-
-    age_cdf = cumsum(s.a_prob; dims = 1)
-    for d in 1:s.nD; age_cdf[:, d] ./= age_cdf[end, d]; end
-    dProp_cdf = cumsum(s.dProp); dProp_cdf ./= dProp_cdf[end]
-    mP0_cdf   = cumsum(s.mP0; dims = 1)
-    for d in 1:s.nD; mP0_cdf[:, d] ./= mP0_cdf[end, d]; end
-
-    return SimBuffer(
-        zeros(s.nG, s.nD), zeros(s.nD, s.nL), zeros(s.nD, s.nL), zeros(s.nG, s.nD),
-        zeros(Int, nR, nT), zeros(nR, nT), Float64.(s.mIg0),
-        zeros(s.nL), zeros(s.nD, s.nD),
-        age_cdf, dProp_cdf, mP0_cdf,
-        Vector{Int32}(undef, max_n), Vector{Int32}(undef, max_n), Vector{Int64}(undef, max_n),
-        Vector{Int32}(undef, max_n), Vector{Int32}(undef, max_n), Vector{Int64}(undef, max_n),
-        Vector{Float64}(undef, max_n), Vector{Float64}(undef, max_n), Vector{Int}(undef, max_n),
-        Vector{Int32}(undef, max_n), Vector{Int32}(undef, max_n),
-        max_n)
+    nT = length(s.eqm_dates);  nR = s.n_class * s.nD
+    return SimBuffer(CoreInput(s), zeros(Int32, nR, nT), Float64.(s.mIg0),
+                     zeros(N_BASE + s.nD * (s.nD - 1) + s.nV))
 end
 
 # ─── BufferPool: hand out SimBuffers safely to parallel tasks ────────────────
 #
 # A BufferPool is a small queue (a Channel) holding exactly N buffers.  A task
 # `take!`s one (waiting if all are in use), runs its simulation, and `put!`s it
-# back.  No buffer is ever shared, and at most N exist, so peak memory is fixed
-# in advance.  (Picking buffers by Threads.threadid() is unsafe: tasks can move
-# between threads, and from Julia 1.12 thread ids no longer start at 1.)
+# back.  No buffer is ever shared, and at most N exist.  (Picking buffers by
+# Threads.threadid() is unsafe: tasks can move between threads.)
 
 """A fixed-size, thread-safe pool of SimBuffers (one per concurrent simulation)."""
 struct BufferPool
@@ -476,319 +525,143 @@ function with_buffer(f, pool::BufferPool)
     end
 end
 
-"""Approximate address space reserved by one SimBuffer, in MB (for log messages)."""
+"""Approximate memory held by one SimBuffer, in MB (for log messages)."""
 buffer_mb(buf::SimBuffer) = Base.summarysize(buf) / 2^20
 
 # ─── Optional detailed output (R keepGenotypes = TRUE) ───────────────────────
 
 """
 SimRecord collects what R's m.nfds(..., keepGenotypes = TRUE) returns besides
-the summary statistic:
-  * the infection history book (hHist): cleared infections, at most 500 per
-    month (a random subset when more cleared, = R maxHist);
-  * the final population (host ID, genotype, deme, number of bacteria in the
-    same host) for the host-state table.
+the summary statistic (genotype and deme numbers are 1-based here):
+  * the infection history book: cleared infections, at most `max_hist` per
+    month (a uniform random subset when more cleared, = R maxHist);
+    h_imm = true when the clearance was by immunity (x_m);
+  * the final population: host ID, genotype, deme, number of bacteria in the
+    same host (f_ncoinf), distinct strains in that host (f_nstr) and the
+    host's strain ceiling (f_cap);
+  * blocked: per simulated month, the offspring bursts blocked by a host's
+    strain ceiling.
 Pass one to simulate!(θ, s, buf; rec = SimRecord()).
 """
 mutable struct SimRecord
     max_hist ::Int
-    # history book, one entry per recorded clearance
     h_hid    ::Vector{Int64};  h_geno ::Vector{Int32};  h_deme ::Vector{Int32}
     h_age    ::Vector{Float64}; h_tinf ::Vector{Int};   h_tclr ::Vector{Int}
-    h_ncoinf ::Vector{Int32}
-    # final population
+    h_ncoinf ::Vector{Int32};  h_imm  ::Vector{Bool}
     f_hid    ::Vector{Int64};  f_geno ::Vector{Int32};  f_deme ::Vector{Int32}
-    f_ncoinf ::Vector{Int32};  f_tinf ::Int
+    f_ncoinf ::Vector{Int32};  f_nstr ::Vector{Int32};  f_cap  ::Vector{Int32}
+    f_tinf   ::Int
+    blocked  ::Vector{Int}
 end
 SimRecord(max_hist::Int = 500) =
-    SimRecord(max_hist, Int64[], Int32[], Int32[], Float64[], Int[], Int[], Int32[],
-              Int64[], Int32[], Int32[], Int32[], 0)
+    SimRecord(max_hist, Int64[], Int32[], Int32[], Float64[], Int[], Int[], Int32[], Bool[],
+              Int64[], Int32[], Int32[], Int32[], Int32[], Int32[], 0, Int[])
 
 function reset!(r::SimRecord)
-    for v in (r.h_hid, r.h_geno, r.h_deme, r.h_age, r.h_tinf, r.h_tclr, r.h_ncoinf,
-              r.f_hid, r.f_geno, r.f_deme, r.f_ncoinf)
+    for v in (r.h_hid, r.h_geno, r.h_deme, r.h_age, r.h_tinf, r.h_tclr, r.h_ncoinf, r.h_imm,
+              r.f_hid, r.f_geno, r.f_deme, r.f_ncoinf, r.f_nstr, r.f_cap, r.blocked)
         empty!(v)
     end
     r.f_tinf = 0
     return r
 end
 
-"""
-Count how many bacteria share each host.  Host IDs of the live population
-always lie in host_base+1 … h_ctr (see simulate!), so a plain array indexed by
-(ID − host_base) does the job.  Counts go into buf.scr2[1:h_ctr-host_base].
-"""
-function count_hosts!(buf::SimBuffer, n::Int, host_base::Int64, h_ctr::Int64)
-    m = Int(h_ctr - host_base)
-    fill!(view(buf.scr2, 1:m), 0)
-    for i in 1:n
-        buf.scr2[buf.hid[i] - host_base] += 1
-    end
-    return m
+"""Julia mirror of the C struct `nfds_record` (field order/types must match)."""
+mutable struct CRecord
+    max_hist::Int64
+    nh::Int64
+    h_id::Ptr{Int64}; h_geno::Ptr{Int32}; h_deme::Ptr{Int32}; h_age::Ptr{Float64}
+    h_tinf::Ptr{Int32}; h_tclr::Ptr{Int32}; h_ncoinf::Ptr{Int32}; h_imm::Ptr{Int32}
+    nf::Int64
+    f_id::Ptr{Int64}; f_geno::Ptr{Int32}; f_deme::Ptr{Int32}; f_ncoinf::Ptr{Int32}
+    f_nstr::Ptr{Int32}; f_cap::Ptr{Int32}
+    f_tinf::Int32
+    nmonth::Int32
+    blocked::Ptr{Int64}
+end
+CRecord(max_hist::Integer) = CRecord(max_hist, 0, C_NULL, C_NULL, C_NULL, C_NULL, C_NULL, C_NULL,
+                                     C_NULL, C_NULL, 0, C_NULL, C_NULL, C_NULL, C_NULL, C_NULL,
+                                     C_NULL, 0, 0, C_NULL)
+
+# Copy n elements from a C array into a new Julia vector of type T (+ shift).
+_cp(::Type{T}, p::Ptr, n::Integer, shift = 0) where {T} =
+    n == 0 ? T[] : T[T(unsafe_load(p, i)) + shift for i in 1:n]
+
+"""Copy a filled CRecord into the Julia SimRecord (1-based genotype/deme)."""
+function copy_record!(r::SimRecord, c::CRecord)
+    nh = Int(c.nh);  nf = Int(c.nf)
+    r.h_hid = _cp(Int64, c.h_id, nh);         r.h_geno = _cp(Int32, c.h_geno, nh, 1)
+    r.h_deme = _cp(Int32, c.h_deme, nh, 1);   r.h_age = _cp(Float64, c.h_age, nh)
+    r.h_tinf = _cp(Int, c.h_tinf, nh);        r.h_tclr = _cp(Int, c.h_tclr, nh)
+    r.h_ncoinf = _cp(Int32, c.h_ncoinf, nh);  r.h_imm = [unsafe_load(c.h_imm, i) != 0 for i in 1:nh]
+    r.f_hid = _cp(Int64, c.f_id, nf);         r.f_geno = _cp(Int32, c.f_geno, nf, 1)
+    r.f_deme = _cp(Int32, c.f_deme, nf, 1);   r.f_ncoinf = _cp(Int32, c.f_ncoinf, nf)
+    r.f_nstr = _cp(Int32, c.f_nstr, nf);      r.f_cap = _cp(Int32, c.f_cap, nf)
+    r.f_tinf = Int(c.f_tinf);                 r.blocked = _cp(Int, c.blocked, Int(c.nmonth))
+    return r
 end
 
 # ─── The simulation (equiv. R m.nfds) ─────────────────────────────────────────
 
+const _CODE_OK, _CODE_FAIL, _CODE_EARLY = Int32(1), Int32(0), Int32(2)
+
+"""
+    sim_core!(θ, s, buf; rec, obs, eps, seed) → (code, dist)
+
+Low-level call into the C core (nfds_simulate in src_v2_c/nfds_core.c).
+  * The C core gets its own 64-bit seed drawn from Julia's task-local RNG, so
+    `Random.seed!(x)` before the call makes the run reproducible.
+  * obs = true → C also computes the distance to the observed statistic and
+    may stop early once the running distance reaches `eps`.
+  * code: 1 finished, 0 failed (R would return NULL), 2 stopped early.
+  * seed = an explicit UInt64 seed for the C generator (default: drawn from
+    Julia's RNG).  The R front end accepts the same seed, which is how the
+    tests check that R and Julia give identical runs.
+"""
+function sim_core!(θ::AbstractVector{<:Real}, s::ModelState, buf::SimBuffer;
+                   rec::Union{Nothing, SimRecord} = nothing, obs::Bool = false, eps::Real = Inf,
+                   seed::Union{Nothing, UInt64} = nothing)
+    length(θ) == length(buf.θ64) ||
+        throw(ArgumentError("θ has $(length(θ)) values; expected $(length(buf.θ64)) (see param_names)"))
+    buf.θ64 .= θ
+    seed = something(seed, rand(UInt64))    # one draw from Julia's RNG seeds the C generator
+    dist = Ref(NaN)
+    crec = rec === nothing ? nothing : CRecord(rec.max_hist)
+    f = core_fn(:nfds_simulate)
+    # GC.@preserve: keep the arrays whose addresses C uses alive and unmoved.
+    code = GC.@preserve buf begin
+        ccall(f, Int32,
+              (Ref{CData}, Ptr{Float64}, Int32, UInt64, Ptr{Int32}, Ptr{Float64}, Float64,
+               Ref{Float64}, Ptr{CRecord}),
+              buf.core.cdata, buf.θ64, Int32(length(buf.θ64)), seed, buf.result,
+              obs ? pointer(buf.mIg0_f) : Ptr{Float64}(C_NULL), Float64(eps), dist,
+              crec === nothing ? Ptr{CRecord}(C_NULL) : pointer_from_objref(crec))
+    end
+    if crec !== nothing
+        GC.@preserve crec begin
+            code == _CODE_OK ? copy_record!(rec, crec) : reset!(rec)
+            ccall(core_fn(:nfds_record_free), Cvoid, (Ptr{CRecord},), pointer_from_objref(crec))
+        end
+    end
+    code == -1 && throw(ArgumentError("C core: wrong number of parameters"))
+    code == -2 && throw(ArgumentError("C core: total host travel out of a deme ≥ 1"))
+    code == -3 && throw(OutOfMemoryError())
+    code == -4 && throw(ArgumentError("C core: paretoAlpha must be > 1, x_m in [0, 1], coInf ≥ 0"))
+    return code, dist[]
+end
+
 """
     simulate!(θ, s, buf; rec = nothing) → Bool
 
-One forward run of the NFDS model, following src_v2_r/nfds.r m.nfds().
-Writes the simulated summary statistic into buf.result and returns true, or
-returns false when R would return NULL (a deme empties, the population dies
-out or reaches 10 × k).  θ is in prior units (see the parameter table).
-With `rec` (a SimRecord) the infection history and final population are kept.
+One forward run of the NFDS model (the C core; = R m.nfds()).  Writes the
+simulated summary statistic into buf.result and returns true, or returns
+false when R would return NULL (a deme empties, the population dies out or
+reaches 10 × k).  θ is in prior units (see the parameter table).
 """
 function simulate!(θ::AbstractVector{<:Real}, s::ModelState, buf::SimBuffer;
                    rec::Union{Nothing, SimRecord} = nothing)
-    nD = s.nD;  nV = s.nV;  nL = s.nL;  nG = s.nG;  nC = s.n_class
-
-    # ── Parameters [= R nfds.r "Parameter transformation"] ────────────────
-    prop_strong = θ[1]
-    f_sel       = θ[2]
-    w_sel       = θ[3]
-    migration   = θ[4] * 0.2
-    co_inf      = θ[5]
-    mW = buf.mW;  fill!(mW, 0.0);  pair = 5
-    for d1 in 1:nD, d2 in 1:nD
-        d1 == d2 && continue
-        pair += 1;  mW[d1, d2] = θ[pair] * 0.1
-    end
-    for d in 1:nD   # [= R stopifnot(rowSums(mWithin) < 1)]
-        sum(view(mW, d, :)) < 1 + 1e-9 || throw(ArgumentError("total travel out of deme $d ≥ 1"))
-    end
-    lVs = [log1p(-θ[5 + nD * (nD - 1) + v] * 0.5) for v in 1:nV]   # log(1 − efficacy) [= R lVs]
-
-    # Per-locus NFDS weights [= R]  sEl = log1p(w); strongest floor(L·propStrong) → log1p(f)
-    fill!(buf.sEl, log1p(w_sel))
-    n_strong = floor(Int, nL * prop_strong)
-    for j in 1:n_strong;  buf.sEl[s.sel_rank[j]] = log1p(f_sel);  end
-
-    pop_runaway = 10 * s.k                       # [= R popRunaway]
-    k_round     = round(Int, s.k)
-    rec === nothing || reset!(rec)
-
-    # ── Initial population [= R nfds.r "Initial population"] ──────────────
-    # nInit bacteria per deme (25 % of kD for the Massachusetts input), each a
-    # random pre-vaccine isolate of that deme; every bacterium in its own host.
-    n = 0
-    for d in 1:nD, _ in 1:s.n_init[d]
-        n += 1
-        buf.gen[n] = rand(s.tag_pre[d]);  buf.dem[n] = d;  buf.hid[n] = n
-    end
-    h_ctr     = Int64(n)     # last host ID handed out          [= R hCtr]
-    host_base = Int64(0)     # live hosts have IDs host_base+1 … h_ctr
-    t_inf     = s.t_min      # month the current infections began [= R tInf]
-
-    fill!(buf.result, 0)
-    t_ptr = 1
-
-    # ═══ Main loop: one iteration per month [= R tIme] ═════════════════════
-    for t in (s.t_min + 1):s.n_gen
-
-        # ── A. Genotype counts per deme ───────────────────────────────────
-        fill!(buf.cnt, 0.0)
-        for i in 1:n;  buf.cnt[buf.gen[i], buf.dem[i]] += 1.0;  end
-        nPer = vec(sum(buf.cnt; dims = 1))
-        any(<(1), nPer) && return false          # [= R if(any(nPer < 1)) return(NULL)]
-
-        # ── B. ★ NFDS fitness [= R nfdsU = exp(G0 %*% ((eqm.pre − t2r) * sEl))] ──
-        # freq[d, l]      = share of bacteria in deme d that carry gene l
-        # adj[d, l]       = (pre-vaccine share − current share) × weight of gene l
-        # nfds_fit[g, d]  = exp( Σ over genes carried by g of adj[d, gene] )
-        # A gene that is now rarer than before the vaccine gives a positive term.
-        mul!(buf.freq, buf.cnt', s.G0)
-        buf.freq ./= nPer
-        buf.adj .= (s.eqm_pre' .- buf.freq) .* buf.sEl'
-        mul!(buf.nfds_fit, s.G0, buf.adj')
-        buf.nfds_fit .= exp.(buf.nfds_fit)
-
-        # ── C–E. Host age, vaccine, offspring ─────────────────────────────
-        surv = 1 - migration                     # [= R × (1 − migration)]
-        for i in 1:n
-            g = buf.gen[i];  d = buf.dem[i]
-            # C. new host, new age [= R hAge ~ aProb[, deme]]
-            age = s.a_lev[searchsortedfirst(view(buf.age_cdf, :, d), rand())]
-            buf.h_age[i] = age
-            # D. vaccine [= R cOv = (t ≥ start) & (age − (t − start) < window)] × uptake
-            #    "age − (t − start)" = the host's age when the vaccine started;
-            #    only hosts YOUNGER than the window at that time were offered it.
-            lvp = 0.0
-            for v in 1:nV
-                sv = s.vstart[v, d]
-                (t >= sv && age - (t - sv) < s.a_coh[v, d]) || continue
-                lvp += s.u_pt[v, d] * s.VTmat[g, v] * lVs[v]
-            end
-            # E. expected offspring [= R pi.Omega × kD/nPer]
-            λ = buf.nfds_fit[g, d] * exp(lvp) * surv * (s.kD[d] / nPer[d])
-            # A non-finite or astronomically large rate means R's rpois/rnbinom
-            # would give NA or a total far above popRunaway → R returns NULL.
-            (isfinite(λ) && λ < 1e15) || return false
-            buf.λ[i] = λ
-        end
-        total_off = 0
-        if co_inf < 1e-5                          # [= R rpois]
-            for i in 1:n
-                o = rand(Poisson(buf.λ[i]));  buf.offspring[i] = o;  total_off += o
-            end
-        else                                      # [= R rnbinom(mu = λ, size = 1/coInf)]
-            r = 1 / co_inf
-            for i in 1:n
-                o = rand(NegativeBinomial(r, r / (r + buf.λ[i])))
-                buf.offspring[i] = o;  total_off += o
-            end
-        end
-        (total_off < 1 || total_off >= pop_runaway) && return false   # [= R]
-
-        # ── Infection history: record clearances [= R keepGenotypes block] ─
-        # A bacterium with no offspring has cleared from its host.
-        if rec !== nothing
-            count_hosts!(buf, n, host_base, h_ctr)
-            nclr = 0
-            for i in 1:n
-                buf.offspring[i] == 0 && (nclr += 1; buf.scr1[nclr] = i)
-            end
-            take = min(nclr, rec.max_hist)
-            for j in 1:take       # random subset without replacement [= R sample(clr, maxHist)]
-                r = rand(j:nclr);  buf.scr1[j], buf.scr1[r] = buf.scr1[r], buf.scr1[j]
-                i = buf.scr1[j]
-                push!(rec.h_hid, buf.hid[i]);   push!(rec.h_geno, buf.gen[i])
-                push!(rec.h_deme, buf.dem[i]);  push!(rec.h_age, buf.h_age[i])
-                push!(rec.h_tinf, t_inf);       push!(rec.h_tclr, t)
-                push!(rec.h_ncoinf, buf.scr2[buf.hid[i] - host_base])
-            end
-        end
-
-        # ── F. New hosts and co-infection [= R nfds.r "assign new host IDs"] ─
-        # Parent number p (counting only parents with offspring, p = 1..nNew)
-        # gets a brand-new host, ID h_ctr + p; all its offspring live there.
-        n_new = 0
-        for i in 1:n;  buf.offspring[i] > 0 && (n_new += 1);  end
-        new_base = h_ctr
-        h_ctr   += n_new
-
-        # Cross-genotype co-infection [= R "forwarding-address book"]:
-        # Within each deme, nMrg random pairs of parents (A, B) are chosen and
-        # B's offspring move into A's host.  Pairs are drawn ONLY among parents
-        # of the same deme (2026-12-01, model owner's decision), so a host never
-        # holds bacteria from two demes; bacteria change deme only by host
-        # travel (mWithin) or immigration.  With one deme this is the same
-        # random draws and result as before.
-        # scr1 = this deme's parents, shuffled (first nMrg = A, next nMrg = B);
-        # scr2[p] = whose host parent p's offspring end up in.
-        merged = false
-        if co_inf > 0 && n_new >= 2
-            p_mrg = co_inf / (1 + co_inf)
-            fwd = view(buf.scr2, 1:n_new);  fwd .= 1:n_new
-            for dd in 1:nD
-                m = 0;  p = 0                     # parents (numbered 1..nNew) living in deme dd
-                for i in 1:n
-                    buf.offspring[i] > 0 || continue
-                    p += 1
-                    (nD == 1 || buf.dem[i] == dd) && (m += 1; buf.scr1[m] = p)
-                end
-                m >= 2 || continue
-                n_mrg = rand(Binomial(m ÷ 2, p_mrg))
-                (n_mrg > 0 && 2 * n_mrg <= m) || continue
-                pm = view(buf.scr1, 1:m)
-                for j in 1:2n_mrg                 # only the first 2·nMrg places matter
-                    r = rand(j:m);  pm[j], pm[r] = pm[r], pm[j]
-                end
-                for j in 1:n_mrg;  fwd[pm[n_mrg + j]] = pm[j];  end
-                merged = true
-            end
-        end
-
-        # Expand to the offspring generation [= R kEep = rep(seq_along(gen1), oFf)]
-        ptr = 0;  p = 0
-        for i in 1:n
-            o = buf.offspring[i];  o == 0 && continue
-            p += 1
-            h = new_base + (merged ? buf.scr2[p] : p)
-            g = buf.gen[i];  d = buf.dem[i]
-            for _ in 1:o
-                ptr += 1
-                buf.new_gen[ptr] = g;  buf.new_dem[ptr] = d;  buf.new_hid[ptr] = h
-            end
-        end
-        buf.gen, buf.new_gen = buf.new_gen, buf.gen
-        buf.dem, buf.new_dem = buf.new_dem, buf.dem
-        buf.hid, buf.new_hid = buf.new_hid, buf.hid
-        n = ptr;  host_base = new_base;  t_inf = t
-
-        # ── G1. Host travel between demes [= R "HETEROGENEOUS METAPOPULATION"] ─
-        # Decided per HOST so co-infecting bacteria travel together.  A host's
-        # "home" deme is the deme of its first bacterium (= R uHdeme0); since
-        # merges stay within a deme, all its bacteria share that deme.
-        if nD > 1 && any(>(0), mW)
-            home = view(buf.scr1, 1:n_new);  fill!(home, 0)
-            for i in 1:n
-                h = buf.hid[i] - host_base
-                home[h] == 0 && (home[h] = buf.dem[i])
-            end
-            dest = view(buf.scr2, 1:n_new);  dest .= home
-            for h in 1:n_new
-                dd = home[h];  dd == 0 && continue     # ID not in use (merged away)
-                p_leave = sum(view(mW, dd, :))         # diagonal is 0
-                (p_leave > 0 && rand() < p_leave) || continue
-                u = rand() * p_leave;  acc = 0.0;  to = dd
-                for d2 in 1:nD                         # destination ∝ mW[dd, d2]
-                    d2 == dd && continue
-                    acc += mW[dd, d2];  to = d2
-                    u <= acc && break
-                end
-                dest[h] = to
-            end
-            for i in 1:n
-                h = buf.hid[i] - host_base
-                dest[h] != home[h] && (buf.dem[i] = dest[h])
-            end
-        end
-
-        # ── G2. Immigration from outside [= R nMig ~ Binomial(round(k), min(1, m·k/n))] ─
-        # On average m·k immigrants per month; each goes to a deme in proportion
-        # to deme size, has a genotype from that deme's SC-balanced pool, and a
-        # new host of its own.
-        if migration > 0
-            n_mig = rand(Binomial(k_round, min(1.0, migration * s.k / n)))
-            n + n_mig > buf.max_n && return false    # cannot happen (see "Capacity")
-            for _ in 1:n_mig
-                d = searchsortedfirst(buf.dProp_cdf, rand())
-                n += 1;  h_ctr += 1
-                buf.gen[n] = searchsortedfirst(view(buf.mP0_cdf, :, d), rand())
-                buf.dem[n] = d;  buf.hid[n] = h_ctr
-            end
-        end
-
-        # ── H. Survey months: sample like the real survey [= R rec.eQm] ───
-        # Draw nObs[month, deme] bacteria (with replacement) from each deme and
-        # count them by class.
-        if t_ptr <= length(s.eqm_dates) && t == s.eqm_dates[t_ptr]
-            for d in 1:nD
-                n_td = s.nObs[t_ptr, d];  n_td == 0 && continue
-                m = 0
-                for i in 1:n;  buf.dem[i] == d && (m += 1; buf.scr1[m] = i);  end
-                m == 0 && return false                 # [= R if(!length(iD)) return(NULL)]
-                for _ in 1:n_td
-                    i = buf.scr1[rand(1:m)]
-                    buf.result[(d - 1) * nC + s.class_idx[buf.gen[i]], t_ptr] += 1
-                end
-            end
-            t_ptr += 1
-        end
-    end   # ═══ end of monthly loop ═════════════════════════════════════════
-
-    # ── Final population snapshot [= R hostState] ─────────────────────────
-    if rec !== nothing
-        count_hosts!(buf, n, host_base, h_ctr)
-        resize!(rec.f_hid, n);  resize!(rec.f_geno, n)
-        resize!(rec.f_deme, n); resize!(rec.f_ncoinf, n)
-        for i in 1:n
-            rec.f_hid[i]  = buf.hid[i];  rec.f_geno[i] = buf.gen[i]
-            rec.f_deme[i] = buf.dem[i];  rec.f_ncoinf[i] = buf.scr2[buf.hid[i] - host_base]
-        end
-        rec.f_tinf = t_inf
-    end
-    return true
+    code, _ = sim_core!(θ, s, buf; rec = rec)
+    return code == _CODE_OK
 end
 
 # ─── ABC distance [= R nfds_jsd] ──────────────────────────────────────────────
@@ -797,7 +670,8 @@ end
 Distance between a simulated and the observed summary statistic, with R's
 rules (src_v2_r/nfds.r nfds_jsd): the sum over survey months of the JSD, or the
 maximum nT × log(2) when the simulation failed or any month gives a
-non-finite JSD (e.g. an empty column).
+non-finite JSD (e.g. an empty column).  (The C core computes the same thing
+internally; this Julia version is kept for tests and analysis.)
 """
 function nfds_distance(sim::AbstractMatrix, obs::AbstractMatrix)
     worst = size(obs, 2) * log(2)
@@ -809,11 +683,19 @@ function nfds_distance(sim::AbstractMatrix, obs::AbstractMatrix)
 end
 
 """
-In-place ABC distance: runs simulate! into buf and compares buf.result with
-the observed statistic.  Returns nT × log(2) on simulation failure.
+    abc_distance!(θ, s, buf; eps = Inf) → Float64
+
+Run one simulation and return its distance to the observed statistic
+(nT × log 2 when the run fails).
+
+EARLY REJECTION: with a finite `eps` (the current ABC threshold) the C core
+stops at the first survey month where the running distance already reaches
+eps, and the (partial, ≥ eps) distance is returned.  Distances are sums of
+non-negative monthly terms, so such a run could never be accepted: the set of
+accepted particles is exactly the same as without early stopping, but
+rejected runs cost less.
 """
-function abc_distance!(θ::AbstractVector{<:Real}, s::ModelState, buf::SimBuffer)
-    simulate!(θ, s, buf) || return length(s.eqm_dates) * log(2)
-    buf.result_f .= buf.result
-    return nfds_distance(buf.result_f, buf.mIg0_f)
+function abc_distance!(θ::AbstractVector{<:Real}, s::ModelState, buf::SimBuffer; eps::Real = Inf)
+    _, d = sim_core!(θ, s, buf; obs = true, eps = eps)
+    return d
 end

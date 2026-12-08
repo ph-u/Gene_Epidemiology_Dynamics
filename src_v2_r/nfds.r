@@ -1,9 +1,18 @@
 #!/usr/bin/env Rscript
 # author: ph-u
 # script: nfds.r
-# desc: NFDS ABCSMC v2 -- individual-based simulation
+# desc: NFDS ABCSMC v2 -- individual-based simulation (R front end of the shared C core)
 #
 # ============================================================
+# SINCE 2026-12-08 THE SIMULATION RUNS IN C
+#   The monthly simulation loop lives in ONE C file shared with the Julia
+#   model:  src_v2_c/nfds_core.c  (interface: nfds_core.h, R glue: nfds_r.c).
+#   This file prepares the data in the layout the core expects
+#   (nfds_core_data), loads the compiled library (nfds_lib), calls it, and
+#   turns the results into R objects (m.nfds).  The same seed gives the same
+#   result in R and in Julia.  Read nfds_core.c for the model itself; the
+#   summary below is kept for orientation.
+#
 # VERSION 2 FEATURES
 #
 # METAPOPULATION
@@ -11,325 +20,192 @@
 #   HETEROGENEOUS MIGRATION: mWithin is an nD x nD matrix.
 #   mWithin[d1, d2] = probability per generation that a HOST
 #   in deme d1 travels to deme d2.  All bacteria carried by
-#   that host travel with them (they stay in the same person).
-#   Migration is resolved at the HOST level to keep co-infected
-#   bacteria together.
+#   that host travel with them.
 #
 # MULTIPLE VACCINES
 #   Each vaccine has its own efficacy (vSel, a vector) and its
 #   own roll-out schedule (vStart, aCoh, uPt -- all nVac x nD).
 #
 # HOST AGE STRUCTURE
-#   Each bacterium lives in a person of a certain age (hAge).
-#   Age is redrawn every generation because transmission moves
-#   the bacterium into a DIFFERENT person.  Vaccine coverage is
-#   computed from the person's age and when the vaccine started
-#   in their deme -- not fitted.
+#   Every host gets an age drawn from its deme's observed age
+#   distribution each month (hosts are new people every month,
+#   because transmission moves bacteria into new hosts).
+#   Vaccine coverage follows from age and roll-out -- not fitted.
 #
-# CO-INFECTION
-#   coInf = 0: each person carries one strain (Poisson offspring).
-#   coInf > 0: burst transmission -- a person can receive multiple
-#   bacteria from the same parent (NB offspring), AND bacteria from
-#   different parents IN THE SAME DEME can share the same person
-#   (cross-genotype co-infection, controlled by coInf).  A person
-#   never carries bacteria from two demes.
+# TRANSMISSION (2026-12-08)
+#   Immunity clearance: each bacterium is cleared with probability
+#   x_m before it transmits (fixed, the same for every strain/host).
+#   Offspring ~ Poisson(lambda * W), W ~ Pareto(paretoAlpha) with
+#   mean 1: heavy-tailed transmission (few super-spreaders).
+#
+# CO-INFECTION AND STRAIN CEILING (2026-12-08)
+#   Each parent's offspring go together into one host.  With
+#   probability coInf / (1 + coInf) they land in a host already
+#   infected this month in the same deme.  Every host carries at
+#   most C strains, C = 1 + floor(X), X ~ Exponential(mean lambda_c);
+#   lambda_c ~ Poisson(2) prior (fitted through lambdaC_q ~ U(0,1)).
+#   A new strain arriving at a full host is blocked and lost.
+#   Sources for a small, host-specific number of co-colonising strains:
+#     https://doi.org/10.1128/jcm.00157-11 ; https://doi.org/10.1038/s41564-022-01238-1
 #
 # INFECTION HISTORY (colonisation history)
-#   Every person (host) gets a unique ID (hID).  When the infection
-#   clears (the bacterium fails to produce offspring), we write the
-#   episode into the history book (hHist): who cleared, which
-#   bacterial type, which deme, at what age, start and end month,
-#   and how many bacteria were sharing that person at the time.
+#   Every host gets a unique ID (hID).  When an infection clears
+#   (no onward transmission, or immunity), it is written into the
+#   history book (hHist): host, bacterial type, deme, host age,
+#   start and end month, bacteria sharing the host, and whether
+#   immunity cleared it (clrImm).
 # ============================================================
 #
 # in: source("nfds.r")
 # out: NA
 # arg: 0
-# date: 20260919 (infection/colonisation history + heterogeneous mWithin matrix),
+# date: 20261208 (shared C core; Pareto transmission, x_m, strain ceiling),
+#       20260919 (infection/colonisation history + heterogeneous mWithin matrix),
 #       20260918 (age stratification, metapopulation, multi-vaccine), 20260820
 
+##### Shared C core: locate, build if needed, load #####
+## Where is src_v2_c?  In order: NFDS_C_SRC (the Docker image sets /src_c);
+## ../src_v2_c next to the REAL location of this file (resolves symlinks, so
+## the test fixture works); ../src_v2_c from the working directory.
+nfds_c_src = function(){
+  cand = c(Sys.getenv("NFDS_C_SRC"),
+           if(file.exists("nfds.r")) file.path(dirname(normalizePath("nfds.r")), "..", "src_v2_c"),
+           file.path(Sys.getenv("NFDS_SRC", unset = getwd()), "..", "src_v2_c"),
+           file.path(getwd(), "..", "src_v2_c"))
+  cand = cand[nzchar(cand)]
+  hit  = cand[file.exists(file.path(cand, "nfds_core.c")) | file.exists(file.path(cand, "lib", "nfds_r.so"))]
+  if(!length(hit)) stop("shared C core not found; set NFDS_C_SRC to the src_v2_c folder")
+  normalizePath(hit[1])
+}
+
+## Load lib/nfds_r.so once per R process (each BRREWABC worker loads its own).
+## (Helper names have no leading dot: model.r saves the workspace with ls(),
+## which skips dot-names, and the workers need these functions.)
+## Rebuilt with build.sh when missing or older than the C sources.
+nfds_lib = function(){
+  if(is.loaded("nfds_sim_R", PACKAGE = "nfds_r")) return(invisible(TRUE))
+  dC  = nfds_c_src()
+  lib = file.path(dC, "lib", "nfds_r.so")
+  src = file.path(dC, c("nfds_core.c", "nfds_core.h", "nfds_r.c"))
+  src = src[file.exists(src)]
+  if(!file.exists(lib) || (length(src) && max(file.mtime(src)) > file.mtime(lib))){
+    message("Building the C simulation core in ", dC, " ...")
+    stopifnot(system2("bash", file.path(dC, "build.sh")) == 0)
+  }
+  dyn.load(lib)
+  invisible(TRUE)
+}
+
+## The prepared data in the core's layout (see struct nfds_data in nfds_core.h):
+## 0-based integer indices, double matrices (column-major, as R stores them).
+## Built from the objects setup.r creates, on every call (a few ms, against
+## seconds per simulation), so a changed global (e.g. in a test) is always used.
+nfds_core_data = function(meanStandardize = FALSE){
+  pct = as.numeric(g("percentage initial infected"))
+  dbl = function(x){ x = as.matrix(x); storage.mode(x) = "double"; dimnames(x) = NULL; x }
+  nT  = length(eQm.date)
+  dat = list(
+    eqm_dates = as.integer(eQm.date),
+    nobs      = matrix(as.integer(nObs[as.character(eQm.date), , drop = FALSE]), nT, nD),
+    G0        = dbl(G0),
+    eqm_pre   = dbl(eqm.pre),
+    sel_rank  = as.integer(order(selMode$strength) - 1L),
+    VT        = dbl(VTmat),
+    vstart    = dbl(vStart),
+    a_coh     = dbl(aCoh),
+    u_pt      = dbl(uPt),
+    a_lev     = as.double(aLev),
+    a_prob    = dbl(aProb),
+    kD        = as.double(kD),
+    n_init    = as.integer(pmax(1L, round(kD * pct / 100))),
+    pre_off   = as.integer(c(0L, cumsum(lengths(tag.pre)))),
+    pre_gen   = as.integer(unlist(tag.pre) - 1L),
+    mP0       = dbl(mP0),
+    dProp     = as.double(dProp),
+    class_idx = as.integer(vtsc.idx - 1L),
+    k         = as.double(k),
+    nG = nrow(G0), nL = length(gNam), nD = as.integer(nD), nV = as.integer(nVac),
+    nC = length(vtsc.lev), nA = length(aLev), nT = nT,
+    t_min = as.integer(min(eQm$Month)), n_gen = as.integer(nGen),
+    mean_std = as.integer(meanStandardize))
+  for(nm in c("nG", "nL", "nC", "nA", "nT")) dat[[nm]] = as.integer(dat[[nm]])
+  dat
+}
+
+## lambda_c = Poisson(mean 2) quantile of lambdaC_q (same function as the core).
+nfds_lambda_c = function(q){ nfds_lib(); .Call("nfds_lambda_c_R", as.double(q), PACKAGE = "nfds_r") }
+
+## One call into the core.  theta in PRIOR units, order of nfds_core.h.
+## The core gets its own 64-bit seed from R's RNG, so set.seed() makes a run
+## reproducible.  Returns list(code, ss, dist, rec).
+nfds_run = function(theta, meanStandardize = FALSE, obs = NULL, eps = Inf, maxHist = 0L,
+                     seed = floor(runif(2) * 2^32)){  # low and high 32-bit halves of the seed
+  nfds_lib()
+  .Call("nfds_sim_R", nfds_core_data(meanStandardize), as.double(theta), seed,
+        if(is.null(obs)) NULL else { o = as.matrix(obs); storage.mode(o) = "double"; o },
+        as.double(eps), as.integer(maxHist), PACKAGE = "nfds_r")
+}
+
+## Parameter vector in the core's order from the R-level arguments.
+nfds_theta = function(propStrong, fSelected, wSelected, vSel, migration, coInf, mWithin,
+                       paretoAlpha, x_m, lambdaC_q){
+  stopifnot(is.matrix(mWithin), nrow(mWithin) == nD, ncol(mWithin) == nD,
+            all(diag(mWithin) == 0), length(vSel) == nVac)
+  mw = unlist(lapply(seq_len(nD), function(d1) mWithin[d1, seq_len(nD)[-d1]]))
+  c(propStrong, fSelected, wSelected, migration, coInf, paretoAlpha, x_m, lambdaC_q, mw, vSel)
+}
+
 ##### NFDS individual-based simulation #####
+## Arguments are in PRIOR units (as fitted); the core rescales:
+##   migration x 0.2, mWithin x 0.1, vSel x 0.5, lambda_c = qpois(lambdaC_q, 2).
+## Returns the simulated statistic (keepGenotypes = FALSE), a list of tables
+## (keepGenotypes = TRUE), or NULL when the run fails (a deme empties, the
+## population dies out, or it reaches 10 x k).
 m.nfds = function(propStrong, fSelected, wSelected, vSel, migration,
                   coInf, mWithin,       # mWithin: nD x nD matrix, zero diagonal
+                  paretoAlpha, x_m, lambdaC_q,
                   meanStandardize = FALSE, keepGenotypes = FALSE){
+  th = nfds_theta(propStrong, fSelected, wSelected, vSel, migration, coInf, mWithin,
+                   paretoAlpha, x_m, lambdaC_q)
+  maxHist = 500L   # history rows kept per month (memory bound); increase if needed
+  r  = nfds_run(th, meanStandardize, maxHist = if(keepGenotypes) maxHist else 0L)
+  if(r$code != 1L) return(NULL)
+  if(!keepGenotypes) return(r$ss)
 
-  ## --- Parameter transformation (all priors unif(0,1); rescale here) ---
-  vSel      = vSel * .5        # per-vaccine efficacy: 0-0.5 per month
-  migration = migration * .2   # external immigration: 0-0.2 per month
-
-  ## === HETEROGENEOUS MIGRATION MATRIX ===
-  ## mWithin[d1, d2] = probability a host in deme d1 moves to deme d2 per generation.
-  ## Element-wise rescaling keeps all rates in 0-0.1 per month.
-  mWithin = mWithin * .1
-  stopifnot(is.matrix(mWithin),
-            nrow(mWithin) == nD, ncol(mWithin) == nD,
-            all(diag(mWithin) == 0),
-            all(rowSums(mWithin) < 1 + 1e-9))   # total emigration < 1 per generation
-
-  U = nrow(G0); L = length(gNam)
-
-  ## --- Per-locus NFDS weights ---
-  sEl = rep(log1p(wSelected), L)
-  sEl[order(selMode$strength)[seq_len(floor(L * propStrong))]] = log1p(fSelected)
-
-  ## Pre-compute log vaccine fitness cost (reused every generation)
-  lVs = log1p(-vSel)           # length nVac, <= 0
-
-  ## --- Initial population ---
-  nInit = pmax(1L, round(kD * as.numeric(g("percentage initial infected")) / 100))
-  dEme  = rep(seq_len(nD), nInit)
-  gen1  = unlist(lapply(seq_len(nD), function(dd)
-            sample(tag.pre[[dd]], nInit[dd], replace = TRUE)))
-
-  ## === INFECTION HISTORY: initialise host tracking ===
-  ## hID  = unique integer ID of the person currently carrying each bacterium.
-  ## tInf = month when the current infection started.
-  ## hCtr = counter; increments every time a new person enters the simulation.
-  hCtr = length(gen1)
-  hID  = seq_along(gen1)                          # initial: one unique host per bacterium
-  tInf = rep(min(eQm$Month), length(gen1))        # all pre-vaccine isolates start at t_min
-
-  ## History book: one row per cleared infection episode.
-  ## Columns: hID | geno | deme | age | tInf | tClr | nCoInf
-  maxHist = 500L   # cap per generation (memory bound); increase if needed
-  if(keepGenotypes){
-    hHist = data.frame(hID    = integer(0), geno   = integer(0),
-                       deme   = integer(0), age    = numeric(0),
-                       tInf   = integer(0), tClr   = integer(0),
-                       nCoInf = integer(0))
-  }
-
-  rec.eQm = matrix(0L, nrow = length(vtsc.lev) * nD, ncol = length(eQm.date)); j = 1L
-
-  ## --- Main generation loop ---
-  tIme = (min(eQm$Month) + 1L):nGen
-  for(i in seq_along(tIme)){
-    tNow = tIme[i]
-
-    ## Per-deme locus frequencies (one matrix-vector product for the whole metapopulation)
-    cnt  = vapply(seq_len(nD),
-                  function(dd) tabulate(gen1[dEme == dd], nbins = U),
-                  numeric(U))
-    nPer = colSums(cnt)
-    if(any(nPer < 1L)){ return(NULL) }
-    t2r  = t(crossprod(cnt, G0) / nPer)    # L x nD
-
-    ## === HOST AGE STRUCTURE ===
-    ## Each transmission gives the bacterium a NEW host, so age is redrawn.
-    hAge = numeric(length(gen1))
-    for(dd in seq_len(nD)){
-      s = which(dEme == dd)
-      if(length(s))
-        hAge[s] = aLev[sample.int(length(aLev), length(s),
-                                  replace = TRUE, prob = aProb[, dd])]
-    }
-
-    ## === MULTIPLE VACCINES ===
-    ## A person is covered by vaccine v in their deme if: the vaccine had started
-    ## AND they were young enough when it began.  Coverage is DATA, not fitted.
-    lvp = numeric(length(gen1))
-    for(v in seq_len(nVac)){
-      sV  = vStart[v, dEme]
-      cOv = ((tNow >= sV) & (hAge - (tNow - sV) < aCoh[v, dEme])) * uPt[v, dEme]
-      lvp = lvp + cOv * VTmat[cbind(gen1, v)] * lVs[v]
-    }
-
-    ## Fitness = NFDS term x vaccine pressure x density regulation
-    nfdsU    = exp(G0 %*% ((eqm.pre - t2r) * sEl))    # U x nD
-    pi.Omega = nfdsU[cbind(gen1, dEme)] * exp(lvp) * (1 - migration)
-    fIt.adj  = (kD / nPer)[dEme]
-    if(meanStandardize){ fIt.adj = fIt.adj / mean(pi.Omega) }
-
-    ## === CO-INFECTION: overdispersed offspring ===
-    oFf = if(coInf < 1e-5) rpois(length(gen1), pi.Omega * fIt.adj)
-          else rnbinom(length(gen1), mu = pi.Omega * fIt.adj, size = 1 / coInf)
-    if(anyNA(oFf) || sum(oFf) < 1L || sum(oFf) >= popRunaway){ return(NULL) }
-
-    ## === INFECTION HISTORY: record clearances ===
-    ## A bacterium that produced zero offspring has cleared from its host.
-    if(keepGenotypes){
-      clr = which(oFf == 0L)
-      if(length(clr)){
-        uid        = unique(hID)
-        nCoInf_all = tabulate(match(hID, uid))
-        nCoInf_clr = nCoInf_all[match(hID[clr], uid)]
-        smp = if(length(clr) <= maxHist) clr else sample(clr, maxHist)
-        hHist = rbind(hHist, data.frame(
-          hID    = hID[smp],    geno   = gen1[smp], deme = dEme[smp],
-          age    = hAge[smp],   tInf   = tInf[smp], tClr = tNow,
-          nCoInf = nCoInf_clr[match(smp, clr)]))
-      }
-    }
-
-    ## === INFECTION HISTORY: assign new host IDs to offspring ===
-    ## Each reproducing parent creates a new "person" for its offspring.
-    ## All offspring from the same parent share that person (same-genotype burst).
-    hasOff  = oFf > 0L
-    nNew    = sum(hasOff)
-    newHIDs = seq.int(hCtr + 1L, hCtr + nNew)
-    hCtr    = hCtr + nNew
-    parHID           = integer(length(gen1))
-    parHID[hasOff]   = newHIDs
-
-    ## === CO-INFECTION: cross-genotype sharing ===
-    ## Bacteria from DIFFERENT parents sometimes land in the same person.
-    ## The NB variance drives same-genotype bursts; this block merges
-    ## distinct-genotype hosts, making the sharing cross-genotype.
-    ## PERFORMANCE FIX (2026-12-01): the original version merged hosts one pair
-    ## at a time with  `for(m in ...) parHID[parHID == b] = a`.  Each
-    ## `parHID == b` scans the WHOLE vector (~1e6 bacteria), and there are
-    ## ~1e5 merges per month, so one simulation took > 17 minutes (99.8 % of
-    ## the profile).  The version below does all merges in ONE pass and gives
-    ## bit-for-bit identical results (same random numbers, same host IDs).
-    ##
-    ## How it works -- think of it as a forwarding-address book:
-    ##   * Parent k (k = 1..nNew, counting only parents with offspring) owns
-    ##     the new host newHIDs[k].
-    ##   * pm is a shuffled list of those parents.  The first nMrg entries are
-    ##     the "receiving" hosts (A); the next nMrg entries are the hosts that
-    ##     move in with them (B).  The A-list and B-list never overlap, so one
-    ##     forwarding step is enough (no chains like B -> A -> C).
-    ##   * fwd[k] = which parent's host the offspring of parent k end up in.
-    ##     It starts as "your own host" (fwd[k] = k) and B-parents are
-    ##     redirected to their partner A.
-    ##
-    ## SAME-DEME RULE (2026-12-01, model owner's decision): pairs are drawn only
-    ## among parents of the SAME deme, so a host never holds bacteria from two
-    ## demes.  Bacteria change deme only by host travel (mWithin) or immigration.
-    ## With one deme this makes the same random draws, and gives the same
-    ## result, as before.
-    if(coInf > 0 && nNew >= 2L){
-      pMrg = coInf / (1 + coInf)
-      fwd  = seq_len(nNew)                         # everyone keeps own host ...
-      pDem = dEme[hasOff]                          # deme of parent k
-      for(dd in seq_len(nD)){
-        idx = if(nD == 1L) seq_len(nNew) else which(pDem == dd)
-        nNd = length(idx)
-        if(nNd < 2L) next
-        nMrg = rbinom(1L, nNd %/% 2L, pMrg)
-        if(nMrg > 0L && nMrg * 2L <= nNd){
-          pm = idx[sample.int(nNd)]                # shuffled parents of deme dd
-          fwd[pm[nMrg + seq_len(nMrg)]] = pm[seq_len(nMrg)]  # ... except B -> A
-        }
-      }
-      parHID[hasOff] = newHIDs[fwd]                # all of B's offspring move into A's host
-    }
-
-    ## Expand all vectors to offspring generation
-    kEep = rep(seq_along(gen1), oFf)
-    gen1 = gen1[kEep]; dEme = dEme[kEep]
-    hID  = parHID[kEep]              # each offspring inherits its parent's new host ID
-    tInf = rep(tNow, length(gen1))   # infection starts NOW for all offspring
-
-    ##### Recombination (future) #####
-
-    ## ==============================================================
-    ## HETEROGENEOUS METAPOPULATION MIGRATION (nD x nD matrix)
-    ## mWithin[d1, d2] = probability per generation that a HOST in
-    ## deme d1 travels to deme d2.  Diagonal = 0; row sums < 1.
-    ##
-    ## Migration is resolved at the HOST level so that co-infected
-    ## bacteria (sharing the same hID) always move together.
-    ##
-    ## Algorithm:
-    ##   1. Freeze every host's current deme (uHdeme0).
-    ##   2. For each source deme d1, decide independently for each
-    ##      HOST (not bacterium) whether it travels, and if so where.
-    ##   3. Record the new deme in newDeme[].
-    ##   4. After processing all source demes, update dEme for every
-    ##      bacterium in one vectorised step.
-    ## ==============================================================
-    if(any(mWithin > 0) && nD > 1L){
-      uH       = unique(hID)
-      uHdeme0  = dEme[match(uH, hID)]   # frozen deme per unique host
-      newDeme  = uHdeme0                 # will be updated for traveling hosts
-
-      for(dd in seq_len(nD)){
-        hHere = uH[uHdeme0 == dd]       # hosts currently in source deme dd
-        if(!length(hHere)) next
-        rOut = mWithin[dd, seq_len(nD)[-dd]]  # emigration rates: mWithin[from, to]
-        pLv  = sum(rOut); if(pLv <= 0) next
-        ## Each HOST decides independently whether to travel
-        trav = hHere[runif(length(hHere)) < pLv]
-        if(!length(trav)) next
-        dest = seq_len(nD)[-dd]
-        newD = dest[sample.int(nD - 1L, length(trav), replace = TRUE, prob = rOut / pLv)]
-        ## Record destination for each traveling host
-        newDeme[match(trav, uH)] = newD
-      }
-
-      ## Apply all movements in one step (vectorised via match)
-      hostIdx  = match(hID, uH)          # for each bacterium: index into uH
-      changed  = newDeme[hostIdx] != uHdeme0[hostIdx]
-      dEme[changed] = newDeme[hostIdx[changed]]
-    }
-
-    ## External immigration (bacteria from outside the whole system)
-    ## Destination deme ~ deme size; source is SC-balanced within that deme.
-    ## Immigrants receive fresh host IDs and tInf = now.
-    if(migration > 0){
-      nMig = rbinom(1L, round(k), min(1, migration * k / length(gen1)))
-      if(nMig > 0L){
-        nPerD = tabulate(sample.int(nD, nMig, replace = TRUE, prob = dProp), nD)
-        nImm  = sum(nPerD)
-        newG  = unlist(lapply(seq_len(nD), function(dd)
-                  if(nPerD[dd] > 0L) sample.int(U, nPerD[dd],
-                                                replace = TRUE, prob = mP0[, dd])
-                  else integer(0)))
-        gen1 = c(gen1, newG)
-        dEme = c(dEme, rep(seq_len(nD), nPerD))
-        hID  = c(hID,  seq.int(hCtr + 1L, hCtr + nImm))
-        tInf = c(tInf, rep(tNow, nImm))
-        hCtr = hCtr + nImm
-      }
-    }
-
-    ## Sample the simulated population to match observed genomic effort
-    if(tNow %in% eQm.date){
-      cc = numeric(length(vtsc.lev) * nD)
-      for(dd in seq_len(nD)){
-        nTd = nObs[as.character(tNow), dd]
-        if(nTd > 0L){
-          iD = which(dEme == dd)
-          if(!length(iD)){ return(NULL) }
-          s  = iD[sample.int(length(iD), nTd, replace = TRUE)]
-          cc = cc + vtsc(gen1[s], dEme[s])
-        }
-      }
-      rec.eQm[, j] = cc; j = j + 1L
-    }
-  };rm(i)
-
-  if(!keepGenotypes){ return(rec.eQm) }
-
-  ## === INFECTION HISTORY: snapshot of current hosts (final generation) ===
-  uid_fin    = unique(hID)
-  nCoInf_fin = tabulate(match(hID, uid_fin))[match(hID, uid_fin)]
-  hostState  = data.frame(
-    hID          = hID,
-    geno         = gen1,
-    tag          = tag0[gen1],
-    SC           = sc0[gen1],
-    deme         = dEme,
-    tInf         = tInf,
-    duration_now = nGen - tInf,
-    nCoInf       = nCoInf_fin,
-    coInfected   = nCoInf_fin > 1L)
-
-  list(ss        = rec.eQm,
-       genotypes = data.frame(row        = seq_len(U), tag = tag0, SC = sc0,
-                              as.data.frame(VTmat),
-                              finalCount = tabulate(gen1, nbins = U)),
-       demeCount = vapply(seq_len(nD),
-                          function(dd) tabulate(gen1[dEme == dd], nbins = U),
-                          numeric(U)),
+  U  = nrow(G0);  x = r$rec
+  ## === INFECTION HISTORY: cleared infections (history book) ===
+  hHist = data.frame(hID = x$h_id, geno = x$h_geno, deme = x$h_deme, age = x$h_age,
+                     tInf = x$h_tinf, tClr = x$h_tclr, nCoInf = x$h_ncoinf, clrImm = x$h_imm)
+  ## === Snapshot of current hosts (final generation) ===
+  hostState = data.frame(
+    hID          = x$f_id,
+    geno         = x$f_geno,
+    tag          = tag0[x$f_geno],
+    SC           = sc0[x$f_geno],
+    deme         = x$f_deme,
+    tInf         = x$f_tinf,
+    duration_now = nGen - x$f_tinf,
+    nCoInf       = x$f_ncoinf,
+    coInfected   = x$f_ncoinf > 1L,
+    nStrain      = x$f_nstr,
+    strainCap    = x$f_cap)
+  demeCount = vapply(seq_len(nD), function(dd) tabulate(x$f_geno[x$f_deme == dd], nbins = U),
+                     numeric(U))
+  list(ss         = r$ss,
+       genotypes  = data.frame(row        = seq_len(U), tag = tag0, SC = sc0,
+                               as.data.frame(VTmat),
+                               finalCount = tabulate(x$f_geno, nbins = U)),
+       demeCount  = demeCount,
        hostState  = hostState,
-       hHist      = if(keepGenotypes) hHist else NULL,
-       hHistStats = hist_stats(if(keepGenotypes) hHist else data.frame()),
+       hHist      = hHist,
+       hHistStats = hist_stats(hHist),
+       blocked    = x$blocked,          # bursts blocked by a strain ceiling, per month
        G          = G0)
 }
 
 ##### Jensen-Shannon divergence (translated from functions.cpp) #####
+## (The core computes the ABC distance itself with the same formula; this R
+## version is kept for analysis and tests.)
 jsd = function(p, q){
   p = p / sum(p); q = q / sum(q); m = (p + q) / 2; s = 0
   i = m > 0 & p > 0; s = s + 0.5 * sum(p[i] * log(p[i] / m[i]))
@@ -366,11 +242,12 @@ nfds_jsd = function(x, ss_obs){
                     sep = "=", collapse = "  ")))
   flush(stdout())
 
-  sim = m.nfds(x[["propStrong"]], x[["fSelected"]], x[["wSelected"]], vSel,
-               x[["migration"]], x[["coInf"]], mW)
-  if(is.null(sim) || any(is.na(sim))){ return(ncol(ss_obs) * log(2)) }
-  d = sum(vapply(seq_len(ncol(ss_obs)), function(j) jsd(sim[,j], ss_obs[,j]), 0))
-  if(!is.finite(d)){ return(ncol(ss_obs) * log(2)) }
-  return(d)
+  ## The core computes the distance (sum over survey months of the JSD;
+  ## nT * log(2) when the run fails or a month is non-finite) [= Julia abc_distance!].
+  th = nfds_theta(x[["propStrong"]], x[["fSelected"]], x[["wSelected"]], vSel,
+                   x[["migration"]], x[["coInf"]], mW,
+                   x[["paretoAlpha"]], x[["x_m"]], x[["lambdaC_q"]])
+  r = nfds_run(th, obs = ss_obs)
+  return(r$dist)
 }
 

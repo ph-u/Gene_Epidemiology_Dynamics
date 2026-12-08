@@ -55,6 +55,7 @@ RUN mkdir -p /opt/julia-depot && \
 #   /src_v1  baseline R model     (src_v1/*.1.r renamed to the names they source)
 #   /src_r   expanded R model     (src_v2_r/)
 #   /src_j   expanded Julia model (src_v2_julia/, default; holds run.sh)
+#   /src_c   shared C simulation core used by BOTH v2 models (src_v2_c/)
 COPY raw /raw
 COPY src_v1/model.1.r /src_v1/model.r
 COPY src_v1/setup.1.r /src_v1/setup.r
@@ -62,6 +63,16 @@ COPY src_v1/nfds.1.r  /src_v1/nfds.r
 COPY src_v1/src.1.r   /src_v1/src.r
 COPY src_v2_r /src_r
 COPY src_v2_julia /src_j
+
+# ── Shared C simulation core (2026-12-08) ─────────────────────────────────────
+# src_v2_c/nfds_core.c holds the monthly simulation for v2_r AND v2_julia.
+# build.sh compiles it twice: lib/libnfds.so (Julia, ccall) and lib/nfds_r.so
+# (R, .Call), with -O3 and no -march=native so it runs on every farm node.
+# Any library copied from a developer machine is removed first.
+# NFDS_C_SRC tells nfds.jl and nfds.r where the core lives inside the image.
+COPY src_v2_c /src_c
+RUN rm -rf /src_c/lib && bash /src_c/build.sh /src_c/lib && ls -l /src_c/lib
+ENV NFDS_C_SRC=/src_c
 # /data is created empty; mount real data at run time, e.g.
 #   docker run -v /host/data:/data gdyn bash /src_j/run.sh v2_julia 1
 RUN mkdir -p /data

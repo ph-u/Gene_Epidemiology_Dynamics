@@ -16,6 +16,15 @@
 #   max_attempts           = 100000  (BRREWABC default; model.r does not set it)
 #   use_lhs_for_first_iter = TRUE    generation 1 = Latin hypercube over the prior
 #
+# ── SPEED (2026-12-08) ───────────────────────────────────────────────────────
+# Every simulation runs in the shared C core (src_v2_c/nfds_core.c, see
+# nfds.jl).  On top of that, from generation 2 on each proposal is simulated
+# with EARLY REJECTION: the core stops at the first survey month where the
+# running distance already reaches the current threshold ε (the distance is a
+# sum of non-negative monthly terms, so that proposal can never be accepted).
+# The accepted particles, their weights and distances are exactly those of a
+# full run; only rejected proposals get cheaper.
+#
 # The steps of each generation are explained in run_abc_smc() below.  Output
 # files have the same names and columns as BRREWABC's (res/csv/…), and the
 # posterior export writes the same tables as model.r.
@@ -30,6 +39,15 @@
 #   PILOT=n      = only run n prior simulations and print the distance range
 #                  (same as R's PILOT mode), then stop.
 #   NFDS_OUT     = output folder (default ../data/run_<seed>)
+#   NFDS_GOOD_REGION = "lo,hi": use this good region instead of running the pilot
+#   PILOT=region = run only the good-region pilot (writes res/csv/pilot_good_region.csv)
+#   NFDS_N_PARTICLES = particles per generation (default 500)
+#   RESUME: a folder that already holds res/csv/all_accepted_particles.csv is
+#           continued automatically (resubmit the same seed after a time-out)
+#
+# STOPPING (2026-12-08): before the fit, pilot_good_region() finds the range of
+# distances that good parameters produce; the fit's final threshold ε is placed
+# inside that range and the fit stops (see run_abc_smc).
 
 @isdefined(abc_distance) || include(joinpath(@__DIR__, "nfds.jl"))
 
@@ -161,15 +179,20 @@ Evaluate the rows of Θ (one parameter vector per row) in parallel and return
 their distances.  Each simulation re-seeds its own random-number stream with
 seeds[i] (drawn by the caller from the master seed), so results do not depend
 on the number of threads or on which thread ran what.
+
+`eps` = the current ABC threshold: a simulation whose running distance reaches
+it stops early (see abc_distance!).  Its returned distance is then only a
+lower bound (≥ eps) — fine, because such a proposal is rejected anyway.
 """
-function evaluate(R::Runner, Θ::AbstractMatrix, seeds::AbstractVector, g::Int, offset::Int)
+function evaluate(R::Runner, Θ::AbstractMatrix, seeds::AbstractVector, g::Int, offset::Int;
+                  eps::Real = Inf)
     d = Vector{Float64}(undef, size(Θ, 1))
     Threads.@threads for i in axes(Θ, 1)
         θ = Θ[i, :]
         log_θ(R, g, offset + i, θ)
         d[i] = with_buffer(R.pool) do buf
             Random.seed!(seeds[i])
-            abc_distance!(θ, R.state, buf)
+            abc_distance!(θ, R.state, buf; eps = eps)
         end
     end
     return d
@@ -186,7 +209,11 @@ Generation 1: a Latin hypercube of `n_particles` prior points; ALL are kept
               (weight 1), whatever their distance.
 Then, after every generation g:
   1. weights are normalised to sum to 1;
-  2. stop if g > 1 and ε ≤ eps_min;
+  2. stop if g > 1 and ε ≤ eps_min — or, with `good_region = (lo, hi)`, stop
+     right after the generation whose ε was placed inside [lo, hi] (when the
+     usual next ε first reaches ≤ hi it is clamped into [lo, hi]; see
+     pilot_good_region).  A fit that stops for another reason first writes
+     res/csv/GOOD_REGION_NOT_REACHED.txt;
   3. kernel sd = sd of the accepted particles (per parameter);
   4. next ε = `q` quantile of the accepted distances; stop if ε did not
      change for the 2nd time;
@@ -215,7 +242,9 @@ function run_abc_smc(state::ModelState, seed::Int;
                      max_attempts ::Int     = 100_000,
                      out_dir      ::String  = "../data/run_$seed",
                      batch        ::Int     = 4 * Threads.nthreads(),
-                     runner       ::Union{Nothing, Runner} = nothing)
+                     runner       ::Union{Nothing, Runner} = nothing,
+                     good_region  ::Union{Nothing, Tuple{Float64, Float64}} = nothing,
+                     resume       ::Bool    = false)
 
     Random.seed!(seed)
     lo, hi = prior_bounds(state.nD, state.nV)
@@ -238,8 +267,47 @@ function run_abc_smc(state::ModelState, seed::Int;
     sd = fill(0.01, n_dim)
     ε  = Inf;  not_improved = 0;  gen = 1
     attempts = 0;  n_acc = 0
+    final_gen = false          # true once ε has been placed inside the good region
+    reached   = good_region === nothing
+
+    # ── RESUME (2026-12-08) ──────────────────────────────────────────────────
+    # A farm job can stop before a fit is done (queue time limit, node
+    # failure).  With resume = true the fit carries on
+    # from the generations already in res/csv/ (all_accepted_particles.csv,
+    # thresholds.csv): the last generation becomes the "previous" one, and the
+    # next threshold, kernel and good-region decision are computed exactly as
+    # at the end of a generation below.  Random numbers continue from a new
+    # stream (seed + last generation), so a resumed fit is valid but not
+    # bit-identical to an uninterrupted one.  A fit that already ended inside
+    # the good region is returned unchanged.
+    acc_path = joinpath(csv_dir, "all_accepted_particles.csv")
+    if resume && isfile(acc_path)
+        all_acc = CSV.read(acc_path, DataFrame)
+        thr_path = joinpath(csv_dir, "thresholds.csv")
+        isfile(thr_path) && (thresholds = CSV.read(thr_path, DataFrame;
+                                                   types = Dict(:gen => Int, :dist1 => Float64,
+                                                                :acceptance_rate => Float64)))
+        last = maximum(all_acc.gen)
+        sub  = all_acc[all_acc.gen .== last, :]
+        P, dists, logw = Matrix{Float64}(sub[:, pnames]), Vector{Float64}(sub.dist1), log.(sub.pWeight)
+        n_particles = nrow(sub)
+        println("Resuming from generation $last ($(nrow(all_acc)) accepted particles on file)")
+        if good_region !== nothing && last > 1 && nrow(thresholds) > 0 &&
+           good_region[1] <= thresholds.dist1[end] <= good_region[2]
+            println("This fit already ended inside the good region; nothing to do.")
+            return all_acc
+        end
+        Random.seed!(seed + last)
+        sd = empirical_sd(P)
+        ε  = quantile(dists, q)
+        if good_region !== nothing && ε <= good_region[2]
+            ε = clamp(ε, good_region[1], good_region[2]);  final_gen = true
+        end
+        gen = last + 1
+    end
 
     while gen <= max_gen
+        t_gen = time()           # for the per-generation run time and throughput below
         @printf("%s | gen %d | threshold %s | kernel sd %s\n", Libc.strftime(time()), gen,
                 gen == 1 ? "-" : @sprintf("%.5f", ε), join([@sprintf("%.4g", v) for v in sd], " "))
         flush(stdout)
@@ -264,7 +332,7 @@ function run_abc_smc(state::ModelState, seed::Int;
                     i = searchsortedfirst(cdf, rand())   # pick an old particle by weight
                     Θ[b, :] = perturb(view(P, i, :), sd, lo, hi)
                 end
-                d = evaluate(R, Θ, rand(UInt64, batch), gen, attempts)
+                d = evaluate(R, Θ, rand(UInt64, batch), gen, attempts; eps = ε)   # early rejection
                 for b in 1:batch                          # examine in proposal order
                     attempts += 1
                     if d[b] < ε
@@ -288,8 +356,11 @@ function run_abc_smc(state::ModelState, seed::Int;
         end
 
         acc_rate = n_acc / attempts
-        @printf("%s | gen %d done | attempts %d | acceptance rate %.3f | peak RSS %d MB\n",
-                Libc.strftime(time()), gen, attempts, acc_rate, rss_mb())
+        # Run time and throughput: use these to project the remaining run time
+        # (next generation ≈ n_particles / acceptance rate simulations).
+        dt = time() - t_gen
+        @printf("%s | gen %d done | attempts %d | acceptance rate %.3f | %.1f h | %.2f sims/s | peak RSS %d MB\n",
+                Libc.strftime(time()), gen, attempts, acc_rate, dt / 3600, attempts / max(dt, 1e-9), rss_mb())
 
         # ── Store this generation ─────────────────────────────────────────
         P, dists, logw = newP, newd, newlw
@@ -305,12 +376,28 @@ function run_abc_smc(state::ModelState, seed::Int;
         flush(stdout)
 
         # ── Stopping rules and next generation's settings [= BRREWABC] ────
+        # GOOD REGION (2026-12-08, user decision): with a good region [lo, hi]
+        # from pilot_good_region(), the LAST generation is run with ε inside
+        # [lo, hi] and the fit stops right after it.  ε is never left above the
+        # region (that would stop too early) or pushed below it (that would
+        # only select lucky simulations).
+        if final_gen
+            println("Final generation run with ε = $(round(ε, digits = 5)) inside the good region; the fit stops.")
+            reached = true
+            break
+        end
         if gen > 1 && ε <= eps_min
             println("The distance threshold(s) (epsilon(s)) fall(s) below the predetermined min value!")
             break
         end
         sd    = empirical_sd(P)
         new_ε = quantile(dists, q)
+        if good_region !== nothing && new_ε <= good_region[2]
+            # The usual next threshold has reached the good region (or jumped
+            # past it): clamp it into [lo, hi] and run one final generation.
+            new_ε = clamp(new_ε, good_region[1], good_region[2])
+            final_gen = true
+        end
         if gen > 1 && new_ε == ε
             not_improved += 1
             if not_improved >= 2
@@ -322,6 +409,14 @@ function run_abc_smc(state::ModelState, seed::Int;
         GC.gc()        # free the previous generation's proposal lists
     end
 
+    if !reached
+        # The fit stopped (acceptance rate, attempts, stalled ε or max_gen)
+        # before ε entered the good region: the result is NOT acceptable.
+        msg = "WARNING: the fit stopped before ε entered the good region [$(good_region[1]), $(good_region[2])] " *
+              "(last ε = $(round(ε, digits = 5))).  Do not use this posterior; see README §5.1."
+        println("\n", msg)
+        write(joinpath(csv_dir, "GOOD_REGION_NOT_REACHED.txt"), msg * "\n")
+    end
     println("\nExperiment done! | accepted particles → $(joinpath(csv_dir, "all_accepted_particles.csv")) | peak RSS $(rss_mb()) MB")
     flush(stdout)
     return all_acc
@@ -348,6 +443,137 @@ function run_pilot(state::ModelState, seed::Int, n::Int; runner = nothing)
     return d
 end
 
+# ─── Pilot: the GOOD REGION of distances ──────────────────────────────────────
+#
+# Why (2026-12-08, user decision): BRREWABC's eps_min = 0.05 is never reached
+# on real data — even at good parameter values a simulation is 0.15–0.18 away
+# from the data on Massachusetts, purely because of the model's randomness and
+# the finite survey.  The fit should stop when its threshold ε is INSIDE the
+# range of distances that good parameters produce ("good region"): not above
+# it (stopped too early), and not below it (only lucky runs pass).
+#
+# A pilot of prior draws alone cannot see this region (its best draws are far
+# from the best parameters: on Massachusetts prior draws reach 0.195 at best,
+# good parameters 0.145–0.175), so the pilot also searches for good parameters:
+#
+#   1. n0 prior points (Latin hypercube), simulated once each; the n_pre best
+#      are re-scored by the mean of reps_score runs.
+#   2. Refinement rounds (cross-entropy search): take the n_elite best points
+#      by mean score, propose n_round new points around them (Gaussian steps
+#      with the elite's spread, kept inside the prior), score each by the mean
+#      of reps_score runs.  Stop after `patience` rounds without a ≥ 1 %
+#      improvement of the elite's median score (or after max_rounds).
+#   3. Luck check: re-simulate the n_cand best points cand_reps times each and
+#      keep the one with the lowest MEDIAN distance (θ̂).
+#   4. Re-simulate θ̂ n_reps times.  Good region = [q_lo, q_hi] quantiles of
+#      those distances (default 5 % – 95 %).
+
+"""
+    pilot_good_region(state, seed; runner, …) → (lo, hi, θ̂, reps)
+
+Find the good region of distances (see the comment above) and, when `csv_dir`
+is given, write `pilot_good_region.csv` (lo, hi, median, number of
+simulations, θ̂) and `pilot_points.csv` (every scored point, its mean distance
+and number of runs).
+
+Noise matters: at a fixed θ one simulation's distance varies by about ±0.02 on
+Massachusetts — as much as the improvements the search is after — so points
+are scored by the MEAN of `reps_score` runs, and the search only stops after
+`patience` rounds without a ≥ 1 % improvement of the elite's median score.
+"""
+function pilot_good_region(state::ModelState, seed::Int;
+                           runner = nothing, n0::Int = 300, n_pre::Int = 30,
+                           n_round::Int = 60, reps_score::Int = 3, max_rounds::Int = 25,
+                           patience::Int = 3, n_elite::Int = 15, n_cand::Int = 5,
+                           cand_reps::Int = 12, n_reps::Int = 32,
+                           q_lo::Float64 = 0.05, q_hi::Float64 = 0.95,
+                           csv_dir::Union{Nothing, String} = nothing)
+    Random.seed!(hash((seed, :pilot_good_region)));  BLAS.set_num_threads(1)
+    lo, hi = prior_bounds(state.nD, state.nV)
+    pnames = param_names(state.nD, state.nV)
+    R = something(runner, Runner(state, Threads.nthreads()))
+    println("Pilot: searching for the good region of distances …");  flush(stdout)
+    n_sims = 0
+    # Score points: mean distance over `reps` runs each (one parallel batch).
+    function score(Θs::AbstractMatrix, reps::Int)
+        X = repeat(Θs, inner = (reps, 1))
+        d = evaluate(R, X, rand(UInt64, size(X, 1)), 0, n_sims)
+        n_sims += size(X, 1)
+        return vec(mean(reshape(d, reps, :); dims = 1))
+    end
+
+    # 1. prior points (one run each), then the best n_pre re-scored with reps_score runs
+    Θ0 = lhs_prior(n0, lo, hi)
+    d0 = score(Θ0, 1)
+    top = partialsortperm(d0, 1:min(n_pre, n0))
+    Θ = Θ0[top, :];  s = score(Θ, reps_score)
+    # 2. refinement rounds around the elite (by mean score)
+    best = Inf;  stale = 0
+    for r in 1:max_rounds
+        el  = partialsortperm(s, 1:min(n_elite, length(s)))
+        E   = Θ[el, :]
+        sdE = max.(vec(std(E; dims = 1)), 1e-3 .* (hi .- lo))   # keep steps > 0
+        med = median(s[el])
+        @printf("Pilot round %2d: elite median score %.4f | best %.4f | %d simulations\n",
+                r, med, minimum(s), n_sims);  flush(stdout)
+        if med < best * 0.99
+            best = med;  stale = 0
+        else
+            (stale += 1) >= patience && break
+        end
+        Θn = permutedims(reduce(hcat, [perturb(view(E, rand(1:size(E, 1)), :), sdE, lo, hi)
+                                       for _ in 1:n_round]))
+        Θ = vcat(Θ, Θn);  s = vcat(s, score(Θn, reps_score))
+    end
+    # 3. luck check: the best few points, scored with more runs; keep the best median
+    cand = partialsortperm(s, 1:min(n_cand, length(s)))
+    meds = [begin
+                X = repeat(Θ[c:c, :], cand_reps)
+                v = evaluate(R, X, rand(UInt64, cand_reps), 0, n_sims);  n_sims += cand_reps
+                median(v)
+            end for c in cand]
+    θ̂ = Θ[cand[argmin(meds)], :]
+    # 4. the good region at θ̂
+    reps = evaluate(R, repeat(θ̂', n_reps), rand(UInt64, n_reps), 0, n_sims);  n_sims += n_reps
+    glo, ghi = quantile(reps, q_lo), quantile(reps, q_hi)
+    @printf("Pilot done: good region [%.4f, %.4f] (median %.4f) from %d simulations\n",
+            glo, ghi, median(reps), n_sims)
+    flush(stdout)
+    if csv_dir !== nothing
+        mkpath(csv_dir)
+        CSV.write(joinpath(csv_dir, "pilot_good_region.csv"),
+                  hcat(DataFrame(lo = glo, hi = ghi, median = median(reps), q_lo = q_lo, q_hi = q_hi,
+                                 n_sims = n_sims), DataFrame(permutedims(θ̂), pnames)))
+        CSV.write(joinpath(csv_dir, "pilot_points.csv"),
+                  hcat(DataFrame(Θ, pnames), DataFrame(score = s, runs = reps_score)))
+    end
+    return (lo = glo, hi = ghi, θ̂ = θ̂, reps = reps)
+end
+
+"""
+Good region to use for a fit, in this order: ENV["NFDS_GOOD_REGION"] = "lo,hi";
+an earlier pilot's res/csv/pilot_good_region.csv in the output folder (so a
+resubmitted job, or a fit after a PILOT=region job, does not repeat it);
+otherwise a new pilot_good_region().
+"""
+function good_region_for_fit(state::ModelState, seed::Int; runner, csv_dir)
+    s = strip(get(ENV, "NFDS_GOOD_REGION", ""))
+    if !isempty(s)
+        v = parse.(Float64, split(s, ","))
+        length(v) == 2 && v[1] <= v[2] || error("NFDS_GOOD_REGION must be \"lo,hi\" with lo ≤ hi")
+        println("Good region from NFDS_GOOD_REGION: [$(v[1]), $(v[2])]")
+        return (v[1], v[2])
+    end
+    f = joinpath(csv_dir, "pilot_good_region.csv")      # a pilot already run for this folder
+    if isfile(f)
+        g = CSV.read(f, DataFrame)
+        println("Good region from $f: [$(g.lo[1]), $(g.hi[1])]")
+        return (Float64(g.lo[1]), Float64(g.hi[1]))
+    end
+    g = pilot_good_region(state, seed; runner = runner, csv_dir = csv_dir)
+    return (g.lo, g.hi)
+end
+
 # ─── Posterior export (= R model.r "Export") ──────────────────────────────────
 
 """Headline statistics of an infection-history table (= R hist_stats in src.r)."""
@@ -366,7 +592,8 @@ end
 Re-run every particle of the last generation once more, keeping the full
 genotype and host detail, and write (as model.r does):
 
-  nfdsG_<s>.jld2            G, genotypes, demeCount, hHistStats, par (+ gene names)
+  nfdsG_<s>.jld2            G, genotypes, demeCount, hHistStats, blocked (bursts
+                            blocked by strain ceilings, per month), par (+ λ_c)
   nfdsHostState_<s>.csv.gz  one row per bacterium at the final month
   nfdsHHist_<s>.csv         cleared infections (≤ 500 per month)
   nfdsGenotypes_<date>_<seed>.csv   all particles' genotype tables together
@@ -406,8 +633,10 @@ function export_posterior(state::ModelState, all_acc::DataFrame, seed::Int, out_
         tabs[p] = gT
 
         # Infection history [= R hHist]
+        # clrImm = true when immunity (x_m) cleared the infection
         hH = DataFrame(hID = rec.h_hid, geno = rec.h_geno, deme = rec.h_deme, age = rec.h_age,
-                       tInf = rec.h_tinf, tClr = rec.h_tclr, nCoInf = rec.h_ncoinf)
+                       tInf = rec.h_tinf, tClr = rec.h_tclr, nCoInf = rec.h_ncoinf,
+                       clrImm = rec.h_imm)
         CSV.write(joinpath(out_dir, "nfdsHHist_$sP.csv"), hH)
 
         # Host state at the final month [= R hostState]
@@ -419,14 +648,16 @@ function export_posterior(state::ModelState, all_acc::DataFrame, seed::Int, out_
                        tag = view(state.tags, rec.f_geno), SC = view(state.sc, rec.f_geno),
                        deme = rec.f_deme, tInf = fill(rec.f_tinf, nb),
                        duration_now = fill(state.n_gen - rec.f_tinf, nb),
-                       nCoInf = rec.f_ncoinf, coInfected = rec.f_ncoinf .> 1; copycols = false)
+                       nCoInf = rec.f_ncoinf, coInfected = rec.f_ncoinf .> 1,
+                       nStrain = rec.f_nstr, strainCap = rec.f_cap; copycols = false)
         open(GzipCompressorStream, joinpath(out_dir, "nfdsHostState_$sP.csv.gz"), "w") do io
             CSV.write(io, hs)
         end
 
         jldsave(joinpath(out_dir, "nfdsG_$sP.jld2");
                 G = state.G0, genes = state.gene_names, genotypes = gT, demeCount = cnt,
-                hHistStats = hist_stats(hH), par = DataFrame(post[p:p, :]))
+                hHistStats = hist_stats(hH), blocked = rec.blocked,
+                par = hcat(DataFrame(post[p:p, :]), DataFrame(lambdaC = lambda_c(θ[8]))))
     end
 
     ok = filter(!isnothing, tabs)
@@ -465,11 +696,21 @@ if abspath(PROGRAM_FILE) == @__FILE__
     end
     flush(stdout)
 
-    if haskey(ENV, "PILOT") && !isempty(ENV["PILOT"])
-        run_pilot(state, seed, parse(Int, ENV["PILOT"]))
+    csv_dir = joinpath(out_dir, "res", "csv")
+    pilot   = get(ENV, "PILOT", "")
+    if pilot == "region"            # good-region pilot only (a separate, shorter job)
+        good_region_for_fit(state, seed; runner = Runner(state, Threads.nthreads()), csv_dir = csv_dir)
+    elseif !isempty(pilot)          # quick look at prior-draw distances
+        run_pilot(state, seed, parse(Int, pilot))
     else
-        R = Runner(state, Threads.nthreads())
-        acc = run_abc_smc(state, seed; out_dir = out_dir, runner = R)
+        R  = Runner(state, Threads.nthreads())
+        gr = good_region_for_fit(state, seed; runner = R, csv_dir = csv_dir)
+        # Resume automatically when this folder already holds generations
+        # (e.g. the job was killed by the queue's time limit and resubmitted).
+        np  = parse(Int, get(ENV, "NFDS_N_PARTICLES", "500"))
+        acc = run_abc_smc(state, seed; out_dir = out_dir, runner = R, good_region = gr,
+                          n_particles = np,
+                          resume = isfile(joinpath(csv_dir, "all_accepted_particles.csv")))
         export_posterior(state, acc, seed, out_dir; runner = R)
     end
 end
