@@ -48,8 +48,15 @@ for(i in seq_len(nrow(parIn))){
   vS = vapply(seq_len(nVac), function(v) parIn[[paste0("vSelected", v)]][i], 0)
   mW = matrix(0, nD, nD)
   for(d1 in seq_len(nD)) for(d2 in seq_len(nD)) if(d1 != d2) mW[d1, d2] = parIn[[paste0("mWithin_", d1, "_", d2)]][i]
+  ## Arguments after `migration` are passed BY NAME: m.nfds()'s argument ORDER
+  ## differs between the fitted-coInf model and the fixed-coInf one
+  ## (2026-12-15 diagnostic run), but the NAMES are the same in both, so this
+  ## call works either way and needs no change when that run is reverted.
+  ## coInf comes from the parameter table, which records the value the fit
+  ## actually used (0 while coInf is fixed).
   sS = m.nfds(parIn$propStrong[i], parIn$fSelected[i], parIn$wSelected[i], vS, parIn$migration[i],
-              parIn$coInf[i], mW, parIn$x_m[i], parIn$lambdaC_q[i], meanStandardize = F)
+              mWithin = mW, x_m = parIn$x_m[i], lambdaC_q = parIn$lambdaC_q[i],
+              coInf = parIn$coInf[i], meanStandardize = F)
   if(is.null(sS)) next                              # run failed (population died out / exploded)
   r.nfds = toProp(sS); colnames(r.nfds) = paste0("t", eQm.date)
   rEs[[i]] = cbind(rep = i, cLass, r.nfds)
