@@ -84,6 +84,7 @@ budget, and launches the model. LSF logs go to `../work/pj01-<version>-<job>-<in
 │   ├── run.sh               in-container dispatcher: run.sh [v1|v2_r|v2_julia] <seed entry>
 │   ├── sangerHPC.sh         submitter:            sangerHPC.sh [version] [threads] [MB] [queue]
 │   └── sangerHPC_child.sh   LSF job template (placeholders filled by sangerHPC.sh)
+├── analysis/                R plots of a v2 fit (§6): convergence, posteriors, data vs simulation
 ├── tests_v1/                testthat — technical CI for v1
 ├── tests_v2_r/              testthat — model-behaviour tests for v2_r
 ├── tests_v2_julia/          Test.jl  — model-behaviour tests for v2_julia
@@ -352,6 +353,20 @@ sapply(pt[, 3:(ncol(pt) - 2)], weighted.mean, w = pt$pWeight)
 
 Convergence: ε (`thresholds.csv`) should fall across generations while the
 acceptance rate stays above the 0.1 % stopping rule. Compare posteriors across seeds.
+
+**Plotting a fit (`analysis/`, v2 output).** `bash resMigrate.sh` copies each
+fit's `res/csv/` files (and any `GOOD_REGION_NOT_REACHED.txt`) to
+`res/run_<version>_<seed>-<file>`; move them into `data/<date>/`, then from
+`analysis/` run `Rscript <script>.r <date> [v2_julia | v2_r]` (default v2_julia).
+Plots go to `res/*_<version>_<date>.*`. The posterior is the last generation of
+each seed.
+
+| script | output |
+|---|---|
+| `convergenceCheck.r` | ε drop ratio, parameter median/sd per generation, between-seed agreement, ESS, pairwise plot; warns on fits outside the good region |
+| `dyRecap.r` | posterior histograms per seed, with the 2017 published estimates where they exist |
+| `smc_coda.r` | `coda` diagnostics; one seed = one "chain" |
+| `scMatchPlot.r` | data vs simulated VT;SC proportions per deme and survey month; re-simulates up to 1000 particles via `src_v2_r` (~2.5 s each — run on the farm) |
 
 ---
 
