@@ -28,8 +28,27 @@ bash sangerHPC.sh                 # v2_julia (default): 7 threads, 8000 MB, queu
 bash sangerHPC.sh v2_r            # expanded R model:   20 slots, 12000 MB, "week"
 bash sangerHPC.sh v1              # baseline R model:   20 slots, 12000 MB, "basement"
 bash sangerHPC.sh v2_julia 10 12000 long    # override threads, memory (MB), queue
-bash sangerHPC.sh v2_julia 13 8000 week 2   # 26-core VM: 2 fits x 13 threads
+bash sangerHPC.sh v2_julia 5 8000 week 5    # 26-core VM: 5 fits x 5 threads (see below)
 ```
+
+**On the VM, prefer MORE fits with FEWER threads each.**  One fit scales
+1 → 0.36, 4 → 1.39, 8 → 2.05, 11 → 2.3 simulations/s (measured 2026-12-08 on
+the real data): near-linear to about 4 threads, then flat.  The seeds are
+independent, so what sets the finish time is the total throughput, not one
+fit's speed.  On 26 cores:
+
+| layout | cores used | ≈ total | waves for 10 seeds |
+|---|---|---|---|
+| `… 13 8000 week 2` | 26 | 4.8 sims/s | 5 |
+| `… 8 8000 week 3` | 24 | 6.2 sims/s | 4 |
+| **`… 5 8000 week 5`** | 25 | **8 sims/s** | **2** |
+
+The fourth argument (queue) is ignored on the VM but must still be given to
+reach the fifth.  Memory is not the limit: ~844 MB + ~85 MB per thread per
+fit, so 5 concurrent fits need ≈ 6.4 GB during the ABC and ≈ 9 GB while the
+posteriors export.  (Those throughput figures come from an Apple machine whose
+≥ 8-thread runs land on efficiency cores, so the 8- and 11-thread numbers are
+pessimistic for a homogeneous VM — the ranking holds, the gap is smaller.)
 
 `sangerHPC.sh [version] [threads] [memory_MB] [queue] [concurrent]`:
 
