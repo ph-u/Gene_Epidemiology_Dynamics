@@ -17,7 +17,7 @@ folder, one container image and one HPC launcher.
 
 ---
 
-## 1. Quick start (Sanger farm, all versions)
+## 1. Quick start (Sanger farm or OpenStack VM, all versions)
 
 All three versions run from **`src_v2_julia/`** in the same Apptainer image.
 Choose the version with the first argument:
@@ -28,22 +28,36 @@ bash sangerHPC.sh                 # v2_julia (default): 7 threads, 8000 MB, queu
 bash sangerHPC.sh v2_r            # expanded R model:   20 slots, 12000 MB, "week"
 bash sangerHPC.sh v1              # baseline R model:   20 slots, 12000 MB, "basement"
 bash sangerHPC.sh v2_julia 10 12000 long    # override threads, memory (MB), queue
+bash sangerHPC.sh v2_julia 13 8000 week 2   # 26-core VM: 2 fits x 13 threads
 ```
 
-`sangerHPC.sh [version] [threads] [memory_MB] [queue]`:
+`sangerHPC.sh [version] [threads] [memory_MB] [queue] [concurrent]`:
 
 1. pulls `ghcr.io/ph-u/gene_epidemiology_dynamics:latest` (the C simulation
    core is pre-built inside it);
-2. **v2 versions — one pilot job first** (`sP.sh`, `NFDS_STAGE=pilot`): finds
-   the *good region* of distances once (§5.1) and writes
+2. writes **one** job script, `sC.sh` (a filled-in copy of
+   `sangerHPC_child.sh`), used by **both** stages: the stage is passed in
+   `NFDS_STAGE` and the seed entry in `$LSB_JOBINDEX` (farm) or the first
+   argument (VM), so there is no separate pilot script;
+3. **v2 versions — the pilot runs first** (`NFDS_STAGE=pilot`): it finds the
+   *good region* of distances once (§5.1) and writes
    `data/good_region_<version>.csv`;
-3. submits **one LSF array job with one element per line of `../upload/seed.csv`**
-   (`sC.sh`, 10 seeds = 10 fits). It waits for the pilot (`#BSUB -w "done(…)"`),
-   and **every fit uses the same good region** from that file;
-4. an existing `good_region_<version>.csv` is reused (no new pilot);
+4. then **one fit per non-blank line of `../raw/seed.csv`** (10 seeds = 10
+   fits) — the same file the container reads as `/raw/seed.csv` — with
+   **every fit using the same good region**.  The fits follow the pilot
+   automatically: on the farm an LSF array job submitted with
+   `-w "done(<pilot>)"`, on the VM because the pilot finishes before the loop
+   starts;
+5. an existing `good_region_<version>.csv` is reused (no new pilot);
    `NFDS_REPILOT=1 bash sangerHPC.sh …` forces a new one (e.g. new data).
-   On the OpenStack VM (`$USER == ubuntu`) the pilot runs first, then the seeds
-   locally, 2 at a time.
+
+**Where it runs** is decided by `$USER`: anything but `ubuntu` is the farm
+(LSF), `ubuntu` is the OpenStack VM, where the fits run on the machine itself,
+`[concurrent]` of them at a time.  That argument defaults to as many as the
+cores allow (`nproc / threads`, at least 1): on a 26-core VM with the default
+7 threads that is 3 concurrent fits.  Each concurrent fit also needs about
+`[memory_MB]` of RAM, so lower it on a memory-tight VM.  LSF ignores the
+argument and schedules the array itself.
 
 **Time limits and restarts.** A fit resumes automatically from the generations
 already saved in its folder. Both v2 versions use the `week` queue by default,
@@ -52,7 +66,7 @@ so a long fit is expected to need more than one submission: when a job stops
 pilot is reused and each fit continues where it stopped. The log prints the run time and
 simulations per second of every generation (§7.2).
 
-Inside the container each array element runs `run.sh <version> <seed entry>`.
+Inside the container each fit runs `run.sh <version> <seed entry>`.
 `run.sh` changes into the right model folder, sets the thread count and memory
 budget, and launches the model. LSF logs go to `../work/pj01-<version>-<job>-<index>.{o,e}`.
 
