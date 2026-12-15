@@ -240,7 +240,7 @@ test_that("nfds_jsd bootstraps itself in a worker with an empty globalenv", {
      rm(list = setdiff(ls(globalenv()), c("f", "obs")), envir = globalenv())
      environment(f) <- globalenv()
      cat(f(list(propStrong = .25, fSelected = .1, wSelected = .001, migration = .02,
-                coInf = 0, x_m = .1, lambdaC_q = .5,
+                x_m = .1, lambdaC_q = .5,
                 %s, vSelected1 = .2, vSelected2 = .15), obs))',
     scr, mW_str))),
     stdout = TRUE, stderr = TRUE)
@@ -256,6 +256,8 @@ test_that("nfds_jsd bootstraps itself in a worker with an empty globalenv", {
 ##                   (cross-genotype co-infection).
 ## Since 2026-12-01 (model owner's decision) merges pair parents of the SAME deme
 ## only; the deme rule is pinned by the next test.
+## coInf itself is fixed at COINF_FIXED = 0 for the FIT (2026-12-15); the
+## mechanism is still in the core and is exercised here through mn(coInf = …).
 test_that("co-infection merges hosts across genotypes only when coInf > 0", {
   load_model()
   genoPerHost <- function(hs) tapply(hs$geno, hs$hID, function(z) length(unique(z)))
@@ -294,8 +296,8 @@ test_that("co-infection never puts bacteria from two demes in one host", {
 
 test_that("the same explicit seed gives the identical run (shared C core)", {
   load_model()
-  th <- nfds_theta(.25, .1, .001, c(.2, .15), .02, .5,
-                    matrix(.05, nD, nD) * (1L - diag(nD)), .2, .5)
+  th <- nfds_theta(.25, .1, .001, c(.2, .15), .02,
+                    matrix(.05, nD, nD) * (1L - diag(nD)), .2, .5, coInf = .5)
   a <- nfds_run(th, obs = mIg0, seed = c(42, 0))
   b <- nfds_run(th, obs = mIg0, seed = c(42, 0))
   expect_identical(a, b)

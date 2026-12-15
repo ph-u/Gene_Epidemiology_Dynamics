@@ -70,8 +70,9 @@ set.seed(sEed)
 ##   fSelected        -- strong NFDS coefficient   (rescaled x0.22)
 ##   wSelected        -- weak NFDS coefficient     (rescaled x0.15)
 ##   migration        -- external immigration       (rescaled x0.2)
-##   coInf            -- co-infection: a burst lands in an occupied host with
-##                       probability coInf / (1 + coInf)
+##   (coInf           -- NOT fitted: fixed at COINF_FIXED = 0, so a transmission
+##                       burst never lands in an occupied host; user decision,
+##                       2026-12-15)
 ##   x_m              -- probability a bacterium is cleared by immunity before
 ##                       it transmits                               U(0, 1)
 ##   lambdaC_q        -- strain ceiling: lambda_c = qpois(lambdaC_q, 2), i.e. a
@@ -82,13 +83,12 @@ set.seed(sEed)
 ##   mWithin_d1_d2    -- directed migration d1->d2  (rescaled x0.1)
 ##   vSelected_v      -- vaccine v efficacy         (rescaled x0.5)
 ##
-## Total parameters: 7 + nD*(nD-1) + nVac
+## Total parameters: 6 + nD*(nD-1) + nVac
 prior_dist <- list(nfds = c(
   list(c("propStrong", "unif", 0, 1),
        c("fSelected",  "unif", 1e-6, .22),
        c("wSelected",  "unif", 1e-6, .15),
        c("migration",  "unif", 0, 1),
-       c("coInf",      "unif", 0, 1),
        c("x_m",        "unif", 0, 1),
        c("lambdaC_q",  "unif", 0, 1)),
   ## Heterogeneous migration: one parameter per DIRECTED deme pair
@@ -306,7 +306,7 @@ for(p in seq_len(nrow(pOst))){
     if(d1 != d2) mW[d1, d2] = pOst[[paste0("mWithin_", d1, "_", d2)]][p]
 
   r = m.nfds(pOst$propStrong[p], pOst$fSelected[p], pOst$wSelected[p], vS,
-             pOst$migration[p], pOst$coInf[p], mW,
+             pOst$migration[p], mW,
              pOst$x_m[p], pOst$lambdaC_q[p],
              keepGenotypes = TRUE)
   if(is.null(r)){ next }   # accepted particle may fail under a different seed
@@ -323,6 +323,9 @@ for(p in seq_len(nrow(pOst))){
                hHistStats = r$hHistStats,
                blocked    = r$blocked,          # bursts blocked by strain ceilings, per month
                par        = cbind(pOst[p, , drop = FALSE],
+                                  ## coInf is recorded although it is not fitted,
+                                  ## so the table states the value actually used
+                                  coInf   = COINF_FIXED,
                                   lambdaC = nfds_lambda_c(pOst$lambdaC_q[p]))),
           file.path(oUtDir, paste0("nfdsG_", sP, ".rds")))
 

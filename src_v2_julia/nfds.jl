@@ -29,7 +29,9 @@
 #      its offspring number is Poisson(λ).
 #   F. Each parent's offspring travel as one burst into one host.  With
 #      coInf > 0 a burst may land in a host already infected this month in the
-#      same deme (co-infection).  Every host has a strain ceiling
+#      same deme (co-infection); coInf is FIXED at 0 (see COINF_FIXED), so a
+#      burst always founds a new host unless a travelling or immigrant
+#      bacterium joins one.  Every host has a strain ceiling
 #      C = 1 + floor(Exponential(mean λ_c)); a NEW strain arriving at a full
 #      host is blocked and lost.  A host never holds bacteria from two demes.
 #   G. Hosts may travel between demes; outside bacteria immigrate.
@@ -326,11 +328,9 @@ load_state(path::String) = jldopen(f -> haskey(f, STATE_KEY) ? f[STATE_KEY] : no
 #   2   fSelected       U(1e-6, 0.22)     log1p(fSelected)  (strong loci)
 #   3   wSelected       U(1e-6, 0.15)     log1p(wSelected)  (weak loci)
 #   4   migration       U(0, 1)           × 0.2  immigration per month
-#   5   coInf           U(0, 1)           a burst lands in an occupied host with
-#                                         probability coInf / (1 + coInf)
-#   6   x_m             U(0, 1)           probability a bacterium is cleared by
+#   5   x_m             U(0, 1)           probability a bacterium is cleared by
 #                                         immunity before it transmits
-#   7   lambdaC_q       U(0, 1)           λ_c = Poisson(2)-quantile(lambdaC_q):
+#   6   lambdaC_q       U(0, 1)           λ_c = Poisson(2)-quantile(lambdaC_q):
 #                                         mean of the host strain-ceiling excess.
 #                                         Each host holds at most C = 1 + floor(X)
 #                                         strains, X ~ Exponential(mean λ_c); a new
@@ -338,19 +338,35 @@ load_state(path::String) = jldopen(f -> haskey(f, STATE_KEY) ? f[STATE_KEY] : no
 #                                         Few, host-specific co-colonising strains:
 #                                         https://doi.org/10.1128/jcm.00157-11
 #                                         https://doi.org/10.1038/s41564-022-01238-1
-#   8…  mWithin_d1_d2   U(0, 1)           × 0.1  host travel d1 → d2 per month
+#   7…  mWithin_d1_d2   U(0, 1)           × 0.1  host travel d1 → d2 per month
 #   …   vSelected1..V   U(0, 1)           × 0.5  vaccine efficacy
+#
+# NOT fitted (user decision, 2026-12-15): coInf is FIXED at COINF_FIXED = 0, so
+# co-infection by two independent transmission bursts never happens.  The C
+# core still takes coInf as its 5th parameter (the model code is unchanged);
+# the front ends insert the constant, so the FITTED vector is one shorter than
+# the CORE vector and `param_names` no longer lists coInf.  To study the
+# mechanism anyway, pass `coinf = …` to simulate!/abc_distance!/sim_core!.
 
 """Ordered parameter names for nD demes and nV vaccines (= R prior_dist order)."""
 function param_names(nD::Int, nV::Int)
-    base = ["propStrong", "fSelected", "wSelected", "migration", "coInf", "x_m", "lambdaC_q"]
+    base = ["propStrong", "fSelected", "wSelected", "migration", "x_m", "lambdaC_q"]
     mw   = ["mWithin_$(d1)_$(d2)" for d1 in 1:nD for d2 in 1:nD if d1 ≠ d2]
     vs   = ["vSelected$v" for v in 1:nV]
     return [base; mw; vs]
 end
 
-"""Number of fixed (non-deme, non-vaccine) parameters at the start of θ."""
-const N_BASE = 7
+"""Number of fitted leading (non-deme, non-vaccine) parameters at the start of θ."""
+const N_BASE = 6
+
+"""Co-infection parameter: FIXED, not fitted (user decision, 2026-12-15)."""
+const COINF_FIXED = 0.0
+
+"""Position of coInf in the CORE parameter vector (src_v2_c/nfds_core.h)."""
+const CORE_I_COINF = 5
+
+"""Length of the CORE parameter vector: one more than the fitted one (coInf)."""
+n_core_theta(nD::Int, nV::Int) = N_BASE + 1 + nD * (nD - 1) + nV
 
 """Lower and upper bound of the uniform prior of each parameter (= R model.r)."""
 function prior_bounds(nD::Int, nV::Int)
@@ -457,14 +473,15 @@ Simulate one run for parameter vector θ (prior units, see table above).
 Returns the simulated summary-statistic matrix (same shape as state.mIg0),
 or `nothing` if the run failed (extinction or population runaway).
 """
-function simulate(θ::AbstractVector{<:Real}, s::ModelState)
+function simulate(θ::AbstractVector{<:Real}, s::ModelState; coinf::Real = COINF_FIXED)
     buf = alloc_sim_buffer(s)
-    return simulate!(θ, s, buf) ? copy(buf.result) : nothing
+    return simulate!(θ, s, buf; coinf = coinf) ? copy(buf.result) : nothing
 end
 
 """Run one simulation for θ and return its distance to the data (see abc_distance!)."""
-abc_distance(θ::AbstractVector{<:Real}, s::ModelState; eps::Real = Inf) =
-    abc_distance!(θ, s, alloc_sim_buffer(s); eps = eps)
+abc_distance(θ::AbstractVector{<:Real}, s::ModelState; eps::Real = Inf,
+             coinf::Real = COINF_FIXED) =
+    abc_distance!(θ, s, alloc_sim_buffer(s); eps = eps, coinf = coinf)
 
 # ─── Per-simulation workspace: SimBuffer ─────────────────────────────────────
 # Since the C core (2026-12-08) the big per-bacterium arrays live inside the C
@@ -482,8 +499,9 @@ end
 """Allocate one SimBuffer for the given ModelState (one per concurrent simulation)."""
 function alloc_sim_buffer(s::ModelState)
     nT = length(s.eqm_dates);  nR = s.n_class * s.nD
+    # θ64 is the CORE vector (one longer than the fitted one: it holds coInf).
     return SimBuffer(CoreInput(s), zeros(Int32, nR, nT), Float64.(s.mIg0),
-                     zeros(N_BASE + s.nD * (s.nD - 1) + s.nV))
+                     zeros(n_core_theta(s.nD, s.nV)))
 end
 
 # ─── BufferPool: hand out SimBuffers safely to parallel tasks ────────────────
@@ -613,13 +631,21 @@ Low-level call into the C core (nfds_simulate in src_v2_c/nfds_core.c).
   * seed = an explicit UInt64 seed for the C generator (default: drawn from
     Julia's RNG).  The R front end accepts the same seed, which is how the
     tests check that R and Julia give identical runs.
+  * coinf = the co-infection parameter, which is NOT fitted (COINF_FIXED = 0,
+    user decision 2026-12-15).  θ is the FITTED vector (param_names); the
+    constant is spliced into position CORE_I_COINF of the core vector here, so
+    the C core (and therefore the model) is unchanged.
 """
 function sim_core!(θ::AbstractVector{<:Real}, s::ModelState, buf::SimBuffer;
                    rec::Union{Nothing, SimRecord} = nothing, obs::Bool = false, eps::Real = Inf,
-                   seed::Union{Nothing, UInt64} = nothing)
-    length(θ) == length(buf.θ64) ||
-        throw(ArgumentError("θ has $(length(θ)) values; expected $(length(buf.θ64)) (see param_names)"))
-    buf.θ64 .= θ
+                   seed::Union{Nothing, UInt64} = nothing, coinf::Real = COINF_FIXED)
+    length(θ) == length(buf.θ64) - 1 ||
+        throw(ArgumentError("θ has $(length(θ)) values; expected $(length(buf.θ64) - 1) (see param_names)"))
+    # Fitted θ → core θ: … migration | coInf | x_m …   (one splice, no allocation)
+    @inbounds for i in eachindex(θ)
+        buf.θ64[i < CORE_I_COINF ? i : i + 1] = θ[i]
+    end
+    @inbounds buf.θ64[CORE_I_COINF] = coinf
     seed = something(seed, rand(UInt64))    # one draw from Julia's RNG seeds the C generator
     dist = Ref(NaN)
     crec = rec === nothing ? nothing : CRecord(rec.max_hist)
@@ -655,8 +681,8 @@ false when R would return NULL (a deme empties, the population dies out or
 reaches 10 × k).  θ is in prior units (see the parameter table).
 """
 function simulate!(θ::AbstractVector{<:Real}, s::ModelState, buf::SimBuffer;
-                   rec::Union{Nothing, SimRecord} = nothing)
-    code, _ = sim_core!(θ, s, buf; rec = rec)
+                   rec::Union{Nothing, SimRecord} = nothing, coinf::Real = COINF_FIXED)
+    code, _ = sim_core!(θ, s, buf; rec = rec, coinf = coinf)
     return code == _CODE_OK
 end
 
@@ -691,7 +717,8 @@ non-negative monthly terms, so such a run could never be accepted: the set of
 accepted particles is exactly the same as without early stopping, but
 rejected runs cost less.
 """
-function abc_distance!(θ::AbstractVector{<:Real}, s::ModelState, buf::SimBuffer; eps::Real = Inf)
-    _, d = sim_core!(θ, s, buf; obs = true, eps = eps)
+function abc_distance!(θ::AbstractVector{<:Real}, s::ModelState, buf::SimBuffer;
+                       eps::Real = Inf, coinf::Real = COINF_FIXED)
+    _, d = sim_core!(θ, s, buf; obs = true, eps = eps, coinf = coinf)
     return d
 end

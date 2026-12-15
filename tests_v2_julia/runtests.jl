@@ -163,9 +163,11 @@ end   # @testset "func"
     nT    = length(state.eqm_dates)
     θ_def = default_θ(nD, nV)
     nmw   = nD * (nD - 1)
-    iMW   = N_BASE .+ (1:nmw)                 # mWithin positions in θ (N_BASE = 7)
+    iMW   = N_BASE .+ (1:nmw)                 # mWithin positions in θ (N_BASE = 6)
     iVS   = N_BASE + nmw .+ (1:nV)            # vSelected positions in θ
-    iX, iL = 6, 7                             # x_m, lambdaC_q
+    iX, iL = 5, 6                             # x_m, lambdaC_q
+    # coInf is NOT in θ since 2026-12-15 (fixed at COINF_FIXED = 0); the tests
+    # that need the mechanism pass it explicitly as the `coinf` keyword.
 
     @testset "build_state — dimensions" begin
         @test state.nD == 3
@@ -305,7 +307,7 @@ end   # @testset "func"
         # share of bacteria that leave none is e^(−λ̄) ≈ 0.37.  A heavy-tailed
         # weight W on λ (removed on 2026-12-15) would push this well above 0.5,
         # because E[e^(−λW)] ≥ e^(−λ) (Jensen's inequality).
-        θ = copy(θ_def);  θ[iX] = 0.0;  θ[iMW] .= 0.0;  θ[4] = 0.0;  θ[5] = 0.0
+        θ = copy(θ_def);  θ[iX] = 0.0;  θ[iMW] .= 0.0;  θ[4] = 0.0
         share = Float64[]
         for sd in 1:8
             buf = alloc_sim_buffer(state);  rec = SimRecord(10^7)
@@ -341,9 +343,10 @@ end   # @testset "func"
 
     @testset "strain ceiling: hosts never exceed it; λ_c = 0 allows one strain" begin
         function run(lq)
-            θ = copy(θ_def);  θ[5] = 0.9;  θ[iL] = lq       # coInf high: many landings
+            θ = copy(θ_def);  θ[iL] = lq                   # coInf high: many landings
             buf = alloc_sim_buffer(state);  rec = SimRecord()
-            Random.seed!(5);  simulate!(θ, state, buf; rec = rec) || return nothing
+            Random.seed!(5)
+            simulate!(θ, state, buf; rec = rec, coinf = 0.9) || return nothing
             return rec
         end
         for lq in (0.0, 0.5, 0.99)
@@ -380,7 +383,7 @@ end   # @testset "func"
         # coInf = 0: no landings, so no bursts are blocked by strain ceilings
         # (blocking removes bacteria and lowers the equilibrium below K).
         # x_m = 0: immunity clearance also lowers it, to ≈ (1 − x_m)·K_d (next test).
-        θ = copy(θ_def);  θ[iMW] .= 0.0;  θ[4] = 0.0;  θ[5] = 0.0;  θ[iX] = 0.0
+        θ = copy(θ_def);  θ[iMW] .= 0.0;  θ[4] = 0.0;  θ[iX] = 0.0
         buf = alloc_sim_buffer(state);  rec = SimRecord()
         Random.seed!(7);  ok = simulate!(θ, state, buf; rec = rec)
         @test ok
@@ -391,7 +394,7 @@ end   # @testset "func"
     @testset "immunity clearance x_m shrinks each deme to ≈ (1 − x_m) of its share" begin
         # E[N(t+1)] = (1 − x_m)·(1 − m)·K_d·mean(F·V): the density term K_d/N_d
         # cancels N but not (1 − x_m), so the equilibrium scales with (1 − x_m).
-        θ = copy(θ_def);  θ[iMW] .= 0.0;  θ[4] = 0.0;  θ[5] = 0.0;  θ[iX] = 0.5
+        θ = copy(θ_def);  θ[iMW] .= 0.0;  θ[4] = 0.0;  θ[iX] = 0.5
         ratios = Float64[]
         for sd in 1:8
             buf = alloc_sim_buffer(state);  rec = SimRecord(1)
@@ -417,9 +420,9 @@ end   # @testset "func"
         function sizes(ci)
             out = Float64[];  buf = alloc_sim_buffer(state);  rec = SimRecord()
             for sd in 1:20
-                θ = copy(θ_def);  θ[5] = ci
                 Random.seed!(sd)
-                simulate!(θ, state, buf; rec = rec) && push!(out, length(rec.f_hid) / K)
+                simulate!(θ_def, state, buf; rec = rec, coinf = ci) &&
+                    push!(out, length(rec.f_hid) / K)
             end
             return out
         end
@@ -432,9 +435,10 @@ end   # @testset "func"
     @testset "co-infection puts several genotypes in a host only when coInf > 0" begin
         # [= R test-nfds "co-infection merges hosts across genotypes only when coInf > 0"]
         function max_geno_per_host(ci)
-            θ = copy(θ_def);  θ[5] = ci;  θ[iMW] .= 0.0
+            θ = copy(θ_def);  θ[iMW] .= 0.0
             buf = alloc_sim_buffer(state);  rec = SimRecord()
-            Random.seed!(11);  simulate!(θ, state, buf; rec = rec) || return missing
+            Random.seed!(11)
+            simulate!(θ, state, buf; rec = rec, coinf = ci) || return missing
             seen = Dict{Int64, Set{Int32}}()
             for i in eachindex(rec.f_hid)
                 push!(get!(seen, rec.f_hid[i], Set{Int32}()), rec.f_geno[i])
@@ -458,9 +462,10 @@ end   # @testset "func"
         end
         n_ok = 0
         for mw in (0.0, 0.1), sd in 1:3
-            θ = copy(θ_def);  θ[5] = 0.9;  θ[iMW] .= mw
+            θ = copy(θ_def);  θ[iMW] .= mw
             buf = alloc_sim_buffer(state);  rec = SimRecord()
-            Random.seed!(20 + sd);  simulate!(θ, state, buf; rec = rec) || continue
+            Random.seed!(20 + sd)
+            simulate!(θ, state, buf; rec = rec, coinf = 0.9) || continue
             n_ok += 1
             @test per_host(rec.f_hid, rec.f_deme) == 1      # one deme per host
             @test per_host(rec.h_hid, rec.h_deme) == 1      # also in the history book
@@ -507,8 +512,8 @@ end   # @testset "func"
     @testset "re-used buffers do not leak state between simulations" begin
         buf = alloc_sim_buffer(state)
         Random.seed!(5);  fresh = simulate(θ_def, state)
-        θ_other = copy(θ_def);  θ_other[2] = 0.2;  θ_other[5] = 0.9
-        Random.seed!(6);  simulate!(θ_other, state, buf; rec = SimRecord())
+        θ_other = copy(θ_def);  θ_other[2] = 0.2
+        Random.seed!(6);  simulate!(θ_other, state, buf; rec = SimRecord(), coinf = 0.9)
         Random.seed!(5);  ok = simulate!(θ_def, state, buf)
         @test ok == !isnothing(fresh)
         ok && @test buf.result == fresh
@@ -553,9 +558,11 @@ end   # @testset "nfds"
     @testset "param_names and prior_bounds match the v2-R prior" begin
         nD, nV = 3, 2
         pn = param_names(nD, nV)
-        @test length(pn) == 7 + nD*(nD-1) + nV
-        @test pn[1:7] == ["propStrong", "fSelected", "wSelected", "migration", "coInf",
+        # 2026-12-15: coInf is fixed (COINF_FIXED), so it is no longer fitted
+        @test length(pn) == 6 + nD*(nD-1) + nV
+        @test pn[1:6] == ["propStrong", "fSelected", "wSelected", "migration",
                           "x_m", "lambdaC_q"]
+        @test "coInf" ∉ pn
         for d1 in 1:nD, d2 in 1:nD
             d1 == d2 || @test "mWithin_$(d1)_$(d2)" ∈ pn
         end

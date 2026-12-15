@@ -141,16 +141,16 @@ test_that("every sampling month falls inside the simulated generations", {
   expect_lt(min(eQm$Month), nGen)          # guards the descending (min+1):nGen trap
 })
 
-test_that("abcsmc receives the observed statistic and a 7 + nD*(nD-1) + nVac prior", {
+test_that("abcsmc receives the observed statistic and a 6 + nD*(nD-1) + nVac prior", {
   load_full()
   expect_identical(ABCSMC_CALL$ss_obs, mIg0)
   ## FIX B6: prior now has 5 base + nD*(nD-1) directed mWithin pairs + nVac vaccines
-  ## 2026-12-08: + x_m, lambdaC_q
-  expect_length(prior_dist$nfds, 7 + nD * (nD - 1) + nVac)
+  ## 2026-12-08: + x_m, lambdaC_q;  2026-12-15: coInf is fixed, so no longer fitted
+  expect_length(prior_dist$nfds, 6 + nD * (nD - 1) + nVac)
   ## FIX B7: check all expected parameter names, including each directed pair
   pNms <- vapply(prior_dist$nfds, `[`, character(1), 1)
   expect_setequal(pNms,
-                  c("propStrong", "fSelected", "wSelected", "migration", "coInf",
+                  c("propStrong", "fSelected", "wSelected", "migration",
                     "x_m", "lambdaC_q",
                     unlist(lapply(seq_len(nD), function(d1)
                       paste0("mWithin_", d1, "_", seq_len(nD)[seq_len(nD) != d1]))),
@@ -159,6 +159,7 @@ test_that("abcsmc receives the observed statistic and a 7 + nD*(nD-1) + nVac pri
   ## scalar mWithin was replaced by directed-pair parameters
   expect_false("vSelMod" %in% pNms)
   expect_false("mWithin"  %in% pNms)
+  expect_false("coInf"    %in% pNms)   # fixed at COINF_FIXED, not fitted
   expect_lte(ABCSMC_CALL$distance_threshold_min, ncol(mIg0) * log(2))
 })
 
@@ -167,7 +168,7 @@ test_that("the export passes exactly the fitted parameters, in order", {
   ## check for the loop pattern rather than a literal pOst[["mWithin"]] reference.
   txt <- paste(readLines(file.path(SRC_DIR, "model.r")), collapse = " ")
   expect_false(grepl("vSelMod", txt))
-  for (nm in c("coInf", "x_m", "lambdaC_q", "vSelected"))
+  for (nm in c("x_m", "lambdaC_q", "vSelected"))
     expect_true(grepl(paste0("pOst\\[\\[.*", nm, "|pOst\\$", nm), txt), info = nm)
   ## mWithin is assembled as a matrix from named mWithin_d1_d2 posterior columns
   expect_true(grepl("mWithin_.*d1.*d2|paste0.*mWithin_", txt), info = "mWithin matrix")

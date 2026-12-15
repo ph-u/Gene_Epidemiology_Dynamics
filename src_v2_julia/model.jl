@@ -657,7 +657,10 @@ function export_posterior(state::ModelState, all_acc::DataFrame, seed::Int, out_
         jldsave(joinpath(out_dir, "nfdsG_$sP.jld2");
                 G = state.G0, genes = state.gene_names, genotypes = gT, demeCount = cnt,
                 hHistStats = hist_stats(hH), blocked = rec.blocked,
-                par = hcat(DataFrame(post[p:p, :]), DataFrame(lambdaC = lambda_c(θ[7]))))
+                # coInf is recorded although it is not fitted, so that the output
+                # table states the value the simulation actually used.
+                par = hcat(DataFrame(post[p:p, :]),
+                           DataFrame(coInf = COINF_FIXED, lambdaC = lambda_c(θ[N_BASE]))))
     end
 
     ok = filter(!isnothing, tabs)

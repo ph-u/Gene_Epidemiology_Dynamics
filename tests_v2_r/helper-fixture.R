@@ -83,7 +83,6 @@ stub_abcsmc <- function(model_list, prior_dist, ss_obs, ...) {
          list(gen        = c(1, 1),
               propStrong = c(.20, .30),  fSelected  = c(.10, .12),
               wSelected  = c(.001,.002), migration  = c(.02, .03),
-              coInf      = c(0,   .05),
               x_m        = c(.1,  .2),   lambdaC_q = c(.3, .6)),
          mW_vals,
          list(vSelected1 = c(.10, .15),  vSelected2 = c(.08, .12)))),
@@ -99,17 +98,19 @@ stub_abcsmc <- function(model_list, prior_dist, ss_obs, ...) {
 mn <- function(propStrong = .25, fSelected = .1, wSelected = .001, vSel = c(.2, .15),
                migration = .02, coInf = 0, mWithin = .05,
                x_m = 0, lambdaC_q = .5, ...)
-  m.nfds(propStrong, fSelected, wSelected, vSel, migration, coInf,
+  m.nfds(propStrong, fSelected, wSelected, vSel, migration,
          if (is.matrix(mWithin)) mWithin
          else matrix(mWithin, nD, nD) * (1L - diag(nD)),
-         x_m, lambdaC_q, ...)
+         x_m, lambdaC_q, coInf, ...)
 
 ## FIX B3: nfds_jsd() assembles the mWithin matrix from named parameters
 ## mWithin_d1_d2. p0() now emits one entry per directed deme pair.
 ## migration and all mWithin pairs default to 0: mixing noise would swamp
 ## the weak vaccine signals tested by nfds-suite tests (L6 fix).
 p0 <- function(...) modifyList(
-  c(list(propStrong = .25, fSelected = .1, wSelected = .001, migration = 0, coInf = 0,
+  ## coInf is no longer a fitted parameter (fixed at COINF_FIXED), so it is
+  ## not part of the named parameter list nfds_jsd() receives.
+  c(list(propStrong = .25, fSelected = .1, wSelected = .001, migration = 0,
          x_m = 0, lambdaC_q = .5),
     setNames(as.list(rep(0, nD * (nD - 1))),
              unlist(lapply(seq_len(nD), function(d1)

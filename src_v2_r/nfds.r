@@ -40,7 +40,10 @@
 # CO-INFECTION AND STRAIN CEILING (2026-12-08)
 #   Each parent's offspring go together into one host.  With
 #   probability coInf / (1 + coInf) they land in a host already
-#   infected this month in the same deme.  Every host carries at
+#   infected this month in the same deme.  coInf is NOT fitted: it
+#   is FIXED at COINF_FIXED = 0 (user decision, 2026-12-15), so two
+#   transmission bursts never share a host; hosts are still shared
+#   through travelling hosts and immigrants.  Every host carries at
 #   most C strains, C = 1 + floor(X), X ~ Exponential(mean lambda_c);
 #   lambda_c ~ Poisson(2) prior (fitted through lambdaC_q ~ U(0,1)).
 #   A new strain arriving at a full host is blocked and lost.
@@ -146,9 +149,15 @@ nfds_run = function(theta, meanStandardize = FALSE, obs = NULL, eps = Inf, maxHi
         as.double(eps), as.integer(maxHist), PACKAGE = "nfds_r")
 }
 
+## Co-infection parameter: FIXED, not fitted (user decision, 2026-12-15).
+## The C core still takes it as its 5th parameter, so the model code is
+## unchanged; the front end simply always supplies this constant.  Pass an
+## explicit coInf to nfds_theta()/m.nfds() to study the mechanism in tests.
+COINF_FIXED = 0
+
 ## Parameter vector in the core's order from the R-level arguments.
-nfds_theta = function(propStrong, fSelected, wSelected, vSel, migration, coInf, mWithin,
-                       x_m, lambdaC_q){
+nfds_theta = function(propStrong, fSelected, wSelected, vSel, migration, mWithin,
+                       x_m, lambdaC_q, coInf = COINF_FIXED){
   stopifnot(is.matrix(mWithin), nrow(mWithin) == nD, ncol(mWithin) == nD,
             all(diag(mWithin) == 0), length(vSel) == nVac)
   mw = unlist(lapply(seq_len(nD), function(d1) mWithin[d1, seq_len(nD)[-d1]]))
@@ -162,11 +171,11 @@ nfds_theta = function(propStrong, fSelected, wSelected, vSel, migration, coInf, 
 ## (keepGenotypes = TRUE), or NULL when the run fails (a deme empties, the
 ## population dies out, or it reaches 10 x k).
 m.nfds = function(propStrong, fSelected, wSelected, vSel, migration,
-                  coInf, mWithin,       # mWithin: nD x nD matrix, zero diagonal
-                  x_m, lambdaC_q,
+                  mWithin,              # mWithin: nD x nD matrix, zero diagonal
+                  x_m, lambdaC_q, coInf = COINF_FIXED,
                   meanStandardize = FALSE, keepGenotypes = FALSE){
-  th = nfds_theta(propStrong, fSelected, wSelected, vSel, migration, coInf, mWithin,
-                   x_m, lambdaC_q)
+  th = nfds_theta(propStrong, fSelected, wSelected, vSel, migration, mWithin,
+                   x_m, lambdaC_q, coInf)
   maxHist = 500L   # history rows kept per month (memory bound); increase if needed
   r  = nfds_run(th, meanStandardize, maxHist = if(keepGenotypes) maxHist else 0L)
   if(r$code != 1L) return(NULL)
@@ -245,8 +254,8 @@ nfds_jsd = function(x, ss_obs){
   ## The core computes the distance (sum over survey months of the JSD;
   ## nT * log(2) when the run fails or a month is non-finite) [= Julia abc_distance!].
   th = nfds_theta(x[["propStrong"]], x[["fSelected"]], x[["wSelected"]], vSel,
-                   x[["migration"]], x[["coInf"]], mW,
-                   x[["x_m"]], x[["lambdaC_q"]])
+                   x[["migration"]], mW,
+                   x[["x_m"]], x[["lambdaC_q"]])   # coInf: COINF_FIXED
   r = nfds_run(th, obs = ss_obs)
   return(r$dist)
 }

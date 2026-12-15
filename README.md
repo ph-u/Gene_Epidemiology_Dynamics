@@ -191,17 +191,18 @@ and its C++ source in this model was resolved in favour of the published behavio
 | **Multiple vaccines** | per-vaccine efficacy, per-deme start month, age window and uptake | `vSelected1…n` |
 | **Host age structure** | every host draws an age each month from the observed per-deme distribution; this decides vaccine coverage | — |
 | **Immunity clearance** (2026-12-08) | each bacterium is cleared with fixed probability x_m before it transmits; this lowers the equilibrium population to ≈ (1 − x_m)·K (the crowding term does not cancel it) | `x_m` |
-| **Co-infection** | each parent's offspring go together into one host; with probability coInf/(1+coInf) they land in a host already infected this month **in the same deme**. A host never carries bacteria from two demes, so bacteria cross demes only with travelling hosts (`mWithin`) or as immigrants | `coInf` |
+| **Co-infection** | each parent's offspring go together into one host; with probability coInf/(1+coInf) they land in a host already infected this month **in the same deme**. A host never carries bacteria from two demes, so bacteria cross demes only with travelling hosts (`mWithin`) or as immigrants. **Since 2026-12-15 `coInf` is FIXED at 0 and no longer fitted**, so a transmission burst always founds a new host; hosts are still shared when a travelling host or an immigrant joins one | *(fixed 0)* |
 | **Strain ceiling** (2026-12-08) | each host holds at most C strains, C = 1 + ⌊X⌋, X ~ Exponential(mean λ_c); a new strain arriving at a full host is **blocked and lost**. λ_c has a Poisson(mean 2) prior. Few, host-specific co-colonising strains: J Clin Microbiol 2011 ([10.1128/jcm.00157-11](https://doi.org/10.1128/jcm.00157-11)); Nat Microbiol 2022 ([10.1038/s41564-022-01238-1](https://doi.org/10.1038/s41564-022-01238-1)) | `lambdaC_q` |
 | **Host / infection history** | host IDs, cleared-infection book (`hHist`), final host snapshot | — |
 | **Locus filter** | 5–95 % computed on **pre-vaccine** isolates only | — |
 
 Other v2 differences from v1 that matter when comparing posteriors:
 `fSelected` prior U(1e-6, 0.22) (v1: U(1e-6, 1)); new free parameters
-`coInf`, `x_m`, `lambdaC_q` (v1 has none of these);
+`x_m`, `lambdaC_q` (v1 has neither);
 immigrant numbers use the post-reproduction population size; up to 1000 ABC
 generations (v1: 500).  Before 2026-12-08 `coInf` was the Negative-Binomial
-over-dispersion; it now only sets how often offspring land in an occupied host.
+over-dispersion; it then became the landing probability, and since 2026-12-15 it
+is a fixed constant (0), not a fitted parameter.
 
 ### 4.4 Parameters and priors
 
@@ -211,7 +212,7 @@ over-dispersion; it now only sets how often offspring land in an occupied host.
 | `fSelected` σ_f | U(1e-6, 1) | U(1e-6, 0.22); log1p(σ_f) |
 | `wSelected` σ_w | U(1e-6, 0.15) | U(1e-6, 0.15); log1p(σ_w) |
 | `migration` *m* | U(0,1) × 0.2 | U(0,1) × 0.2 |
-| `coInf` | — | U(0,1); landing probability coInf/(1+coInf) |
+| `coInf` | — | **not fitted**: fixed at 0 (so no co-infection by two transmission bursts). The C core still takes it as its 5th parameter; both front ends supply the constant (`COINF_FIXED` in `src_v2_r/nfds.r`, `nfds.jl`), and the exported parameter tables record `coInf` = 0 |
 | `x_m` | — | U(0,1); immunity clearance probability per month |
 | `lambdaC_q` | — | U(0,1); λ_c = Poisson(2) quantile of `lambdaC_q`, so λ_c has a Poisson(mean 2) prior (BRREWABC only supports uniform priors). Exports also report `lambdaC` = λ_c |
 | `mWithin_d1_d2` | — | U(0,1) × 0.1 |
@@ -562,15 +563,21 @@ data.table, and every v1 and v2_r script parses.
    blocked arrivals) and one shared C core.  A Pareto transmission weight
    (`paretoAlpha`) was added on 2026-12-08 and **removed again on
    2026-12-15**: offspring are Poisson(λ) with no weight, and the parameter
-   is gone from both priors.  v2 output from before these dates is not
-   comparable (new parameters; `coInf` changed meaning).  Points to keep in
-   mind:
+   is gone from both priors.  On **2026-12-15** `coInf` also stopped being
+   fitted: it is fixed at 0, so the fitted vector is 6 + nD·(nD−1) + nV long
+   (`propStrong`, `fSelected`, `wSelected`, `migration`, `x_m`, `lambdaC_q`,
+   the directed `mWithin` pairs and the per-vaccine `vSelected`).  v2 output
+   from before these dates is not comparable (the parameter set changed and
+   `coInf` changed meaning).  Points to keep in mind:
    * `x_m` does **not** cancel against density regulation: it lowers the
      equilibrium population to ≈ (1 − x_m)·K, and together with `migration`'s
      (1 − m) factor it acts mostly through population size (drift), so it may
      be only weakly identifiable from VT × SC proportions.
    * Strain-ceiling blocking also removes bacteria, so with co-infection the
-     population settles below K.
+     population settles below K.  With `coInf` fixed at 0 a burst never lands
+     in an occupied host, so blocking can only hit travelling hosts and
+     immigrants and the ceiling binds rarely; `lambdaC_q` is therefore
+     expected to be weakly identified.
    * Host ages are now drawn once per host (shared by all bacteria in it);
      before, each bacterium drew its own age even when co-infected.
    * Farm (Linux, Julia 1.11) and the Docker build of the C core are not yet
