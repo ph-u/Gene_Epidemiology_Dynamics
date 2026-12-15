@@ -35,8 +35,7 @@
 # TRANSMISSION (2026-12-08)
 #   Immunity clearance: each bacterium is cleared with probability
 #   x_m before it transmits (fixed, the same for every strain/host).
-#   Offspring ~ Poisson(lambda * W), W ~ Pareto(paretoAlpha) with
-#   mean 1: heavy-tailed transmission (few super-spreaders).
+#   A bacterium that is not cleared has Poisson(lambda) offspring.
 #
 # CO-INFECTION AND STRAIN CEILING (2026-12-08)
 #   Each parent's offspring go together into one host.  With
@@ -59,7 +58,8 @@
 # in: source("nfds.r")
 # out: NA
 # arg: 0
-# date: 20261208 (shared C core; Pareto transmission, x_m, strain ceiling),
+# date: 20261215 (Pareto transmission removed),
+#       20261208 (shared C core; x_m, strain ceiling),
 #       20260919 (infection/colonisation history + heterogeneous mWithin matrix),
 #       20260918 (age stratification, metapopulation, multi-vaccine), 20260820
 
@@ -148,11 +148,11 @@ nfds_run = function(theta, meanStandardize = FALSE, obs = NULL, eps = Inf, maxHi
 
 ## Parameter vector in the core's order from the R-level arguments.
 nfds_theta = function(propStrong, fSelected, wSelected, vSel, migration, coInf, mWithin,
-                       paretoAlpha, x_m, lambdaC_q){
+                       x_m, lambdaC_q){
   stopifnot(is.matrix(mWithin), nrow(mWithin) == nD, ncol(mWithin) == nD,
             all(diag(mWithin) == 0), length(vSel) == nVac)
   mw = unlist(lapply(seq_len(nD), function(d1) mWithin[d1, seq_len(nD)[-d1]]))
-  c(propStrong, fSelected, wSelected, migration, coInf, paretoAlpha, x_m, lambdaC_q, mw, vSel)
+  c(propStrong, fSelected, wSelected, migration, coInf, x_m, lambdaC_q, mw, vSel)
 }
 
 ##### NFDS individual-based simulation #####
@@ -163,10 +163,10 @@ nfds_theta = function(propStrong, fSelected, wSelected, vSel, migration, coInf, 
 ## population dies out, or it reaches 10 x k).
 m.nfds = function(propStrong, fSelected, wSelected, vSel, migration,
                   coInf, mWithin,       # mWithin: nD x nD matrix, zero diagonal
-                  paretoAlpha, x_m, lambdaC_q,
+                  x_m, lambdaC_q,
                   meanStandardize = FALSE, keepGenotypes = FALSE){
   th = nfds_theta(propStrong, fSelected, wSelected, vSel, migration, coInf, mWithin,
-                   paretoAlpha, x_m, lambdaC_q)
+                   x_m, lambdaC_q)
   maxHist = 500L   # history rows kept per month (memory bound); increase if needed
   r  = nfds_run(th, meanStandardize, maxHist = if(keepGenotypes) maxHist else 0L)
   if(r$code != 1L) return(NULL)
@@ -246,7 +246,7 @@ nfds_jsd = function(x, ss_obs){
   ## nT * log(2) when the run fails or a month is non-finite) [= Julia abc_distance!].
   th = nfds_theta(x[["propStrong"]], x[["fSelected"]], x[["wSelected"]], vSel,
                    x[["migration"]], x[["coInf"]], mW,
-                   x[["paretoAlpha"]], x[["x_m"]], x[["lambdaC_q"]])
+                   x[["x_m"]], x[["lambdaC_q"]])
   r = nfds_run(th, obs = ss_obs)
   return(r$dist)
 }

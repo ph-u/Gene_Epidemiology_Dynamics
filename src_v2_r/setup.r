@@ -167,5 +167,5 @@ message(sprintf(paste("classes = %d (%d VT|SC x %d demes) | zero cells = %.1f%%"
                       "| median isolates/timepoint = %.0f | ages = %d | params = %d"),
                 nrow(mIg0), length(vtsc.lev), nD, 100 * mean(mIg0 == 0),
                 median(colSums(mIg0)), length(aLev),
-                8L + nD * (nD - 1L) + nVac))
+                7L + nD * (nD - 1L) + nVac))
 

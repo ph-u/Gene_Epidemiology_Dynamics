@@ -72,8 +72,6 @@ set.seed(sEed)
 ##   migration        -- external immigration       (rescaled x0.2)
 ##   coInf            -- co-infection: a burst lands in an occupied host with
 ##                       probability coInf / (1 + coInf)
-##   paretoAlpha      -- Pareto shape of the transmission weight W (E[W] = 1);
-##                       offspring ~ Poisson(lambda * W)            U(1.05, 5)
 ##   x_m              -- probability a bacterium is cleared by immunity before
 ##                       it transmits                               U(0, 1)
 ##   lambdaC_q        -- strain ceiling: lambda_c = qpois(lambdaC_q, 2), i.e. a
@@ -84,14 +82,13 @@ set.seed(sEed)
 ##   mWithin_d1_d2    -- directed migration d1->d2  (rescaled x0.1)
 ##   vSelected_v      -- vaccine v efficacy         (rescaled x0.5)
 ##
-## Total parameters: 8 + nD*(nD-1) + nVac
+## Total parameters: 7 + nD*(nD-1) + nVac
 prior_dist <- list(nfds = c(
   list(c("propStrong", "unif", 0, 1),
        c("fSelected",  "unif", 1e-6, .22),
        c("wSelected",  "unif", 1e-6, .15),
        c("migration",  "unif", 0, 1),
        c("coInf",      "unif", 0, 1),
-       c("paretoAlpha", "unif", 1.05, 5),
        c("x_m",        "unif", 0, 1),
        c("lambdaC_q",  "unif", 0, 1)),
   ## Heterogeneous migration: one parameter per DIRECTED deme pair
@@ -310,7 +307,7 @@ for(p in seq_len(nrow(pOst))){
 
   r = m.nfds(pOst$propStrong[p], pOst$fSelected[p], pOst$wSelected[p], vS,
              pOst$migration[p], pOst$coInf[p], mW,
-             pOst$paretoAlpha[p], pOst$x_m[p], pOst$lambdaC_q[p],
+             pOst$x_m[p], pOst$lambdaC_q[p],
              keepGenotypes = TRUE)
   if(is.null(r)){ next }   # accepted particle may fail under a different seed
 

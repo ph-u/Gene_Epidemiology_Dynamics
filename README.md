@@ -12,7 +12,7 @@ folder, one container image and one HPC launcher.
 | version | folder | language | role | status (2026-12-08) |
 |---|---|---|---|---|
 | **v1** | `src_v1/` | R + BRREWABC | **Benchmark.** Translation of the 2017 C++ model. Do not modify. | Reproduces the published behaviour. |
-| **v2_r** | `src_v2_r/` + `src_v2_c/` | R + BRREWABC, simulation in C | Expanded model (metapopulation, multi-vaccine, age, Pareto transmission, immunity clearance, co-infection with strain ceiling, host history). | Simulation runs in the shared C core since 2026-12-08 (§7); with the new mechanisms off it matches v1 (§8). |
+| **v2_r** | `src_v2_r/` + `src_v2_c/` | R + BRREWABC, simulation in C | Expanded model (metapopulation, multi-vaccine, age, immunity clearance, co-infection with strain ceiling, host history). | Simulation runs in the shared C core since 2026-12-08 (§7); with the new mechanisms off it matches v1 (§8). |
 | **v2_julia** | `src_v2_julia/` + `src_v2_c/` | Julia 1.11, simulation in C | **Latest / default.** Same model as v2_r (the SAME C core) with a multithreaded ABC-SMC that follows BRREWABC. | Gives results identical to v2_r for the same seed (§8). |
 
 ---
@@ -189,7 +189,6 @@ and its C++ source in this model was resolved in favour of the published behavio
 | **Heterogeneous migration** | directed host movement between every pair of demes | `mWithin_d1_d2` (nD × (nD−1)) |
 | **Multiple vaccines** | per-vaccine efficacy, per-deme start month, age window and uptake | `vSelected1…n` |
 | **Host age structure** | every host draws an age each month from the observed per-deme distribution; this decides vaccine coverage | — |
-| **Pareto transmission** (2026-12-08) | offspring ~ Poisson(λ·W), W ~ Pareto(α) scaled to mean 1: same mean, heavy-tailed spread (a few bacteria transmit a lot); α → ∞ gives Poisson | `paretoAlpha` |
 | **Immunity clearance** (2026-12-08) | each bacterium is cleared with fixed probability x_m before it transmits; this lowers the equilibrium population to ≈ (1 − x_m)·K (the crowding term does not cancel it) | `x_m` |
 | **Co-infection** | each parent's offspring go together into one host; with probability coInf/(1+coInf) they land in a host already infected this month **in the same deme**. A host never carries bacteria from two demes, so bacteria cross demes only with travelling hosts (`mWithin`) or as immigrants | `coInf` |
 | **Strain ceiling** (2026-12-08) | each host holds at most C strains, C = 1 + ⌊X⌋, X ~ Exponential(mean λ_c); a new strain arriving at a full host is **blocked and lost**. λ_c has a Poisson(mean 2) prior. Few, host-specific co-colonising strains: J Clin Microbiol 2011 ([10.1128/jcm.00157-11](https://doi.org/10.1128/jcm.00157-11)); Nat Microbiol 2022 ([10.1038/s41564-022-01238-1](https://doi.org/10.1038/s41564-022-01238-1)) | `lambdaC_q` |
@@ -198,7 +197,7 @@ and its C++ source in this model was resolved in favour of the published behavio
 
 Other v2 differences from v1 that matter when comparing posteriors:
 `fSelected` prior U(1e-6, 0.22) (v1: U(1e-6, 1)); new free parameters
-`coInf`, `paretoAlpha`, `x_m`, `lambdaC_q` (v1 is Poisson with none of these);
+`coInf`, `x_m`, `lambdaC_q` (v1 has none of these);
 immigrant numbers use the post-reproduction population size; up to 1000 ABC
 generations (v1: 500).  Before 2026-12-08 `coInf` was the Negative-Binomial
 over-dispersion; it now only sets how often offspring land in an occupied host.
@@ -212,7 +211,6 @@ over-dispersion; it now only sets how often offspring land in an occupied host.
 | `wSelected` σ_w | U(1e-6, 0.15) | U(1e-6, 0.15); log1p(σ_w) |
 | `migration` *m* | U(0,1) × 0.2 | U(0,1) × 0.2 |
 | `coInf` | — | U(0,1); landing probability coInf/(1+coInf) |
-| `paretoAlpha` α | — | U(1.05, 5); W ~ Pareto(α, x_min = (α−1)/α) |
 | `x_m` | — | U(0,1); immunity clearance probability per month |
 | `lambdaC_q` | — | U(0,1); λ_c = Poisson(2) quantile of `lambdaC_q`, so λ_c has a Poisson(mean 2) prior (BRREWABC only supports uniform priors). Exports also report `lambdaC` = λ_c |
 | `mWithin_d1_d2` | — | U(0,1) × 0.1 |
@@ -367,9 +365,9 @@ Seconds per simulation, Massachusetts data (k = 800 000, 72 months), one thread:
 | | before (own code) | C core |
 |---|---|---|
 | v2_julia, Poisson, no co-infection | 3.8 s | **2.7 s** |
-| v2_julia, co-infection 0.5 (NB before, Pareto α 3 now) | 5.8 s | **3.1 s** |
+| v2_julia, co-infection 0.5 (Negative-Binomial before) | 5.8 s | **3.1 s** |
 | v2_r | 7.3–11.7 s | **≈ 2.5 s** |
-| all new mechanisms on (α 3, x_m 0.5, coInf 0.5) | — | 2.3–2.4 s |
+| all new mechanisms on (x_m 0.5, coInf 0.5) | — | 2.3–2.4 s |
 
 Throughput scales 5.4× on 6 threads; peak RSS of a short ABC + export on 6
 threads 1.6 GB. What made it faster: one pass per month over the bacteria;
@@ -473,9 +471,9 @@ Forward simulations at the 2017 point estimates
 hand it identical inputs: for the same 64-bit seed the two give the same run
 (distances equal to the last digit, checked on the Massachusetts data).
 
-| check (2026-12-08) | result |
+| check (2026-12-15, after the Pareto weight was removed) | result |
 |---|---|
-| C core with the new mechanisms off (α = ∞, x_m = 0, coInf = 0) at the 2017 values, 12 seeds | median JSD **0.181**; VT fraction m36/m72 0.111 / 0.066 (v1 0.171, 0.118 / 0.075) |
+| C core with the new mechanisms off (x_m = 0, coInf = 0) at the 2017 values, 12 seeds | median JSD **0.169**; VT fraction m36/m72 0.123 / 0.071 (v1 0.171, 0.118 / 0.075) |
 | R vs Julia, same seed, 5 seeds | identical distances (difference ≤ 4e-16, print rounding) |
 
 ---
@@ -499,7 +497,7 @@ the strong-locus ranking, the SC-balanced immigrant pool, exact survey-sized
 sampling per deme, vaccine coverage rules, deme regulation, the 10 × k runaway
 rule, co-infection merging hosts only when `coInf > 0` and only within a deme, and the infection
 history.  Added 2026-12-08 in both suites: identical runs for an explicit seed,
-heavier Pareto tails → more bacteria with no offspring, `x_m` clearance (none
+offspring are plain Poisson, `x_m` clearance (none
 at 0, everyone at 1) and its (1 − x_m) scaling of the population, `lambdaC_q`
 → Poisson(2) quantile, the strain ceiling (never exceeded; λ_c = 0 → one
 strain per host, with blocked bursts) and, in Julia, early rejection never
@@ -544,11 +542,14 @@ data.table, and every v1 and v2_r script parses.
 4. **Resolved 2026-12-01:** `.github/workflows/` now follow the per-version layout (§9).
 5. Memory is verified locally (Julia 1.13); confirm on the farm (Julia 1.11) with
    the `RSS_MB` column of the log (expected ≲ 2–3 GB with 7 threads).
-6. **2026-12-08: new mechanisms in both v2 versions** (user decisions): Pareto
-   transmission (`paretoAlpha`), immunity clearance (`x_m`), strain ceiling
-   (`lambdaC_q`, blocked arrivals), and one shared C core.  v2 output from
-   before this date is not comparable (four new parameters; `coInf` changed
-   meaning).  Points to keep in mind:
+6. **2026-12-08 / 2026-12-15: new mechanisms in both v2 versions** (user
+   decisions): immunity clearance (`x_m`), strain ceiling (`lambdaC_q`,
+   blocked arrivals) and one shared C core.  A Pareto transmission weight
+   (`paretoAlpha`) was added on 2026-12-08 and **removed again on
+   2026-12-15**: offspring are Poisson(λ) with no weight, and the parameter
+   is gone from both priors.  v2 output from before these dates is not
+   comparable (new parameters; `coInf` changed meaning).  Points to keep in
+   mind:
    * `x_m` does **not** cancel against density regulation: it lowers the
      equilibrium population to ≈ (1 − x_m)·K, and together with `migration`'s
      (1 − m) factor it acts mostly through population size (drift), so it may

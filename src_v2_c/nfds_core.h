@@ -95,14 +95,13 @@ typedef struct {
 #define NFDS_ENOMEM    (-3)
 #define NFDS_EBADPAR   (-4)
 
-/* Number of parameters for nD demes and nV vaccines: 8 + nD*(nD-1) + nV */
+/* Number of parameters for nD demes and nV vaccines: 7 + nD*(nD-1) + nV */
 int32_t nfds_n_theta(int32_t nD, int32_t nV);
 
 /*
  * Run one simulation.
  *   theta  parameters in PRIOR units, order:
- *            propStrong, fSelected, wSelected, migration, coInf,
- *            paretoAlpha, x_m, lambdaC_q,
+ *            propStrong, fSelected, wSelected, migration, coInf, x_m, lambdaC_q,
  *            mWithin_d1_d2 (d1 = 1..nD, d2 = 1..nD, d2 != d1),
  *            vSelected1 .. vSelected<nV>
  *   seed   64-bit seed of the core's own random-number generator

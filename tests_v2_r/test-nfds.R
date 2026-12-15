@@ -240,7 +240,7 @@ test_that("nfds_jsd bootstraps itself in a worker with an empty globalenv", {
      rm(list = setdiff(ls(globalenv()), c("f", "obs")), envir = globalenv())
      environment(f) <- globalenv()
      cat(f(list(propStrong = .25, fSelected = .1, wSelected = .001, migration = .02,
-                coInf = 0, paretoAlpha = 3, x_m = .1, lambdaC_q = .5,
+                coInf = 0, x_m = .1, lambdaC_q = .5,
                 %s, vSelected1 = .2, vSelected2 = .15), obs))',
     scr, mW_str))),
     stdout = TRUE, stderr = TRUE)
@@ -289,27 +289,33 @@ test_that("co-infection never puts bacteria from two demes in one host", {
   expect_true(all(tapply(r$hHist$deme, r$hHist$hID, function(z) length(unique(z))) == 1))
 })
 
-## ── Added 2026-12-08: shared C core, Pareto transmission, x_m, strain ceiling ──
+## ── Added 2026-12-08: shared C core, x_m, strain ceiling ──────────────────────
 ## (mirrors the matching tests in tests_v2_julia/runtests.jl)
 
 test_that("the same explicit seed gives the identical run (shared C core)", {
   load_model()
   th <- nfds_theta(.25, .1, .001, c(.2, .15), .02, .5,
-                    matrix(.05, nD, nD) * (1L - diag(nD)), 3, .2, .5)
+                    matrix(.05, nD, nD) * (1L - diag(nD)), .2, .5)
   a <- nfds_run(th, obs = mIg0, seed = c(42, 0))
   b <- nfds_run(th, obs = mIg0, seed = c(42, 0))
   expect_identical(a, b)
 })
 
-test_that("a heavier Pareto tail means more bacteria transmit nothing", {
+## 2026-12-15: the transmission weight W was removed, so offspring are plain
+## Poisson(lambda).  At carrying capacity lambda ~ 1, so the share of bacteria
+## leaving no offspring is e^(-1) ~ 0.37; a heavy-tailed W would push it above
+## 0.5 (Jensen: E[e^(-lambda W)] >= e^(-lambda)).
+test_that("offspring are plain Poisson", {
   load_model()
-  pZero <- function(a){
-    set.seed(3)
-    r <- mn(paretoAlpha = a, x_m = 0, mWithin = 0, keepGenotypes = TRUE)
-    nrow(r$hHist) / ((nGen - min(eQm$Month)) * nrow(r$hostState))
-  }
-  expect_gt(pZero(1.1), pZero(1e9) + .1)
-  expect_error(mn(paretoAlpha = 1))                  # alpha must be > 1
+  share <- vapply(1:8, function(s){
+    set.seed(s)
+    r <- mn(x_m = 0, coInf = 0, migration = 0, mWithin = 0, keepGenotypes = TRUE)
+    if (is.null(r)) NA_real_
+    else nrow(r$hHist) / ((nGen - min(eQm$Month)) * nrow(r$hostState))
+  }, 0)
+  expect_gte(sum(!is.na(share)), 5)
+  expect_gt(mean(share, na.rm = TRUE), .25)
+  expect_lt(mean(share, na.rm = TRUE), .50)
 })
 
 test_that("x_m: immunity clears bacteria before they transmit", {

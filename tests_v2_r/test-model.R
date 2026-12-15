@@ -141,17 +141,17 @@ test_that("every sampling month falls inside the simulated generations", {
   expect_lt(min(eQm$Month), nGen)          # guards the descending (min+1):nGen trap
 })
 
-test_that("abcsmc receives the observed statistic and a 8 + nD*(nD-1) + nVac prior", {
+test_that("abcsmc receives the observed statistic and a 7 + nD*(nD-1) + nVac prior", {
   load_full()
   expect_identical(ABCSMC_CALL$ss_obs, mIg0)
   ## FIX B6: prior now has 5 base + nD*(nD-1) directed mWithin pairs + nVac vaccines
-  ## 2026-12-08: + paretoAlpha, x_m, lambdaC_q
-  expect_length(prior_dist$nfds, 8 + nD * (nD - 1) + nVac)
+  ## 2026-12-08: + x_m, lambdaC_q
+  expect_length(prior_dist$nfds, 7 + nD * (nD - 1) + nVac)
   ## FIX B7: check all expected parameter names, including each directed pair
   pNms <- vapply(prior_dist$nfds, `[`, character(1), 1)
   expect_setequal(pNms,
                   c("propStrong", "fSelected", "wSelected", "migration", "coInf",
-                    "paretoAlpha", "x_m", "lambdaC_q",
+                    "x_m", "lambdaC_q",
                     unlist(lapply(seq_len(nD), function(d1)
                       paste0("mWithin_", d1, "_", seq_len(nD)[seq_len(nD) != d1]))),
                     paste0("vSelected", seq_len(nVac))))
@@ -167,7 +167,7 @@ test_that("the export passes exactly the fitted parameters, in order", {
   ## check for the loop pattern rather than a literal pOst[["mWithin"]] reference.
   txt <- paste(readLines(file.path(SRC_DIR, "model.r")), collapse = " ")
   expect_false(grepl("vSelMod", txt))
-  for (nm in c("coInf", "paretoAlpha", "x_m", "lambdaC_q", "vSelected"))
+  for (nm in c("coInf", "x_m", "lambdaC_q", "vSelected"))
     expect_true(grepl(paste0("pOst\\[\\[.*", nm, "|pOst\\$", nm), txt), info = nm)
   ## mWithin is assembled as a matrix from named mWithin_d1_d2 posterior columns
   expect_true(grepl("mWithin_.*d1.*d2|paste0.*mWithin_", txt), info = "mWithin matrix")

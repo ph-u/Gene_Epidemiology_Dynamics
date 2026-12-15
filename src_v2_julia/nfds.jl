@@ -26,8 +26,7 @@
 #   C. Every host gets an age drawn from its deme's observed age distribution.
 #   D. Vaccine pressure: vaccine-type bacteria in vaccinated hosts reproduce less.
 #   E. Each bacterium is first cleared by immunity with probability x_m; if not,
-#      its offspring number is Poisson(λ·W) with W ~ Pareto (mean 1): heavy-
-#      tailed transmission (a few bacteria "super-spread").
+#      its offspring number is Poisson(λ).
 #   F. Each parent's offspring travel as one burst into one host.  With
 #      coInf > 0 a burst may land in a host already infected this month in the
 #      same deme (co-infection).  Every host has a strain ceiling
@@ -295,7 +294,8 @@ function build_state(input_csv::String)
 
     @printf("  classes = %d (%d VT|SC x %d demes) | zero cells = %.1f%% | median isolates/timepoint = %.0f | ages = %d | params = %d\n",
             size(mIg0, 1), nC, nD, 100 * mean(==(0), mIg0),
-            nT == 0 ? 0.0 : median(vec(sum(mIg0; dims = 1))), length(a_lev), 5 + nD * (nD - 1) + nV)
+            nT == 0 ? 0.0 : median(vec(sum(mIg0; dims = 1))), length(a_lev),
+            N_BASE + nD * (nD - 1) + nV)   # N_BASE, not a literal: cannot go stale
 
     return ModelState(G0, VTmat, tags, sc, gene_names, deme_lvls, vt_cols,
                       class_idx, nC, mIg0, nObs, eqm_dates, t_min, n_gen,
@@ -328,11 +328,9 @@ load_state(path::String) = jldopen(f -> haskey(f, STATE_KEY) ? f[STATE_KEY] : no
 #   4   migration       U(0, 1)           × 0.2  immigration per month
 #   5   coInf           U(0, 1)           a burst lands in an occupied host with
 #                                         probability coInf / (1 + coInf)
-#   6   paretoAlpha     U(1.05, 5)        Pareto shape of the transmission weight W
-#                                         (offspring ~ Poisson(λ·W), E[W] = 1)
-#   7   x_m             U(0, 1)           probability a bacterium is cleared by
+#   6   x_m             U(0, 1)           probability a bacterium is cleared by
 #                                         immunity before it transmits
-#   8   lambdaC_q       U(0, 1)           λ_c = Poisson(2)-quantile(lambdaC_q):
+#   7   lambdaC_q       U(0, 1)           λ_c = Poisson(2)-quantile(lambdaC_q):
 #                                         mean of the host strain-ceiling excess.
 #                                         Each host holds at most C = 1 + floor(X)
 #                                         strains, X ~ Exponential(mean λ_c); a new
@@ -340,20 +338,19 @@ load_state(path::String) = jldopen(f -> haskey(f, STATE_KEY) ? f[STATE_KEY] : no
 #                                         Few, host-specific co-colonising strains:
 #                                         https://doi.org/10.1128/jcm.00157-11
 #                                         https://doi.org/10.1038/s41564-022-01238-1
-#   9…  mWithin_d1_d2   U(0, 1)           × 0.1  host travel d1 → d2 per month
+#   8…  mWithin_d1_d2   U(0, 1)           × 0.1  host travel d1 → d2 per month
 #   …   vSelected1..V   U(0, 1)           × 0.5  vaccine efficacy
 
 """Ordered parameter names for nD demes and nV vaccines (= R prior_dist order)."""
 function param_names(nD::Int, nV::Int)
-    base = ["propStrong", "fSelected", "wSelected", "migration", "coInf",
-            "paretoAlpha", "x_m", "lambdaC_q"]
+    base = ["propStrong", "fSelected", "wSelected", "migration", "coInf", "x_m", "lambdaC_q"]
     mw   = ["mWithin_$(d1)_$(d2)" for d1 in 1:nD for d2 in 1:nD if d1 ≠ d2]
     vs   = ["vSelected$v" for v in 1:nV]
     return [base; mw; vs]
 end
 
 """Number of fixed (non-deme, non-vaccine) parameters at the start of θ."""
-const N_BASE = 8
+const N_BASE = 7
 
 """Lower and upper bound of the uniform prior of each parameter (= R model.r)."""
 function prior_bounds(nD::Int, nV::Int)
@@ -361,7 +358,6 @@ function prior_bounds(nD::Int, nV::Int)
     lo = zeros(n);  hi = ones(n)
     lo[2] = 1e-6;  hi[2] = 0.22         # fSelected
     lo[3] = 1e-6;  hi[3] = 0.15         # wSelected
-    lo[6] = 1.05;  hi[6] = 5.0          # paretoAlpha (must be > 1 for a finite mean)
     return lo, hi
 end
 
@@ -646,7 +642,7 @@ function sim_core!(θ::AbstractVector{<:Real}, s::ModelState, buf::SimBuffer;
     code == -1 && throw(ArgumentError("C core: wrong number of parameters"))
     code == -2 && throw(ArgumentError("C core: total host travel out of a deme ≥ 1"))
     code == -3 && throw(OutOfMemoryError())
-    code == -4 && throw(ArgumentError("C core: paretoAlpha must be > 1, x_m in [0, 1], coInf ≥ 0"))
+    code == -4 && throw(ArgumentError("C core: x_m must be in [0, 1] and coInf ≥ 0"))
     return code, dist[]
 end
 

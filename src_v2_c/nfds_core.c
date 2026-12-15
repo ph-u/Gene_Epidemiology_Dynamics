@@ -14,15 +14,10 @@
  *   E. Expected offspring  λ_i = F_gd · V · (1 − migration) · K_d / N_d
  *        K_d / N_d is the density regulation that holds deme d near its
  *        carrying capacity K_d.  Then, per bacterium:
- *        1. IMMUNITY CLEARANCE (new, x_m): with probability x_m the host's
- *           immune response clears the bacterium before it transmits -> 0
- *           offspring.  A fixed probability, the same for every strain/host.
- *        2. PARETO TRANSMISSION (new, paretoAlpha): offspring ~ Poisson(λ_i · W),
- *           W ~ Pareto(shape α, scale (α−1)/α) so that E[W] = 1.  The mean stays
- *           λ_i (density regulation unchanged) but the spread is heavy-tailed:
- *           most bacteria transmit little and a few "super-spread".  Smaller α
- *           = heavier tail; α -> infinity gives the plain Poisson model.
- *           (Replaces the Negative-Binomial draw controlled by coInf before.)
+ *        1. IMMUNITY CLEARANCE (x_m): with probability x_m the host's immune
+ *           response clears the bacterium before it transmits -> 0 offspring.
+ *           A fixed probability, the same for every strain and host.
+ *        2. Otherwise the number of offspring is Poisson(λ_i).
  *   F. Hosts of the next generation.  Each parent's offspring travel together
  *      as one "burst" into one host.  Bursts are placed in random order.  With
  *      probability q = coInf/(1+coInf) a burst lands in a host already
@@ -49,8 +44,8 @@
  *   λ_c exactly a Poisson(2) prior with BRREWABC's uniform-only priors.
  *
  * ── SPEED (why this is fast) ──────────────────────────────────────────────────
- *   - One pass over the bacteria per month does fitness, clearance, Pareto
- *     and Poisson draws together (no intermediate vectors).
+ *   - One pass over the bacteria per month does fitness, clearance and the
+ *     Poisson draw together (no intermediate vectors).
  *   - Genes are stored sparsely per genotype, so step B costs Σ(genes carried)
  *     instead of nG × nL.
  *   - Categorical draws (host age, immigrant genotype, immigrant deme) use
@@ -220,13 +215,13 @@ static inline int32_t alias_draw(const alias_t *t, rng_t *r) {
 }
 static void alias_free(alias_t *t) { free(t->prob); free(t->alias); t->prob = NULL; t->alias = NULL; }
 
-/* ═══ Vectorisable exp / log ═══════════════════════════════════════════════
- * libm's exp() and log() are function calls the compiler cannot vectorise
- * (without -ffast-math, which would also break the NaN/Inf checks this file
- * relies on).  These versions are plain arithmetic, so a loop over a block of
- * bacteria compiles to SIMD instructions (2 doubles per instruction on ARM
- * NEON / SSE2, 4 with AVX2).  Accuracy: relative error < 1e-15 (a few ulp),
- * far below anything that matters for the simulation.                      */
+/* ═══ Vectorisable exp ═════════════════════════════════════════════════════
+ * libm's exp() is a function call the compiler cannot vectorise (without
+ * -ffast-math, which would also break the NaN/Inf checks this file relies
+ * on).  This version is plain arithmetic, so the loop that computes e^(−λ)
+ * for a block of bacteria (step E) compiles to SIMD instructions (2 doubles
+ * per instruction on ARM NEON / SSE2, 4 with AVX2).  Accuracy: relative
+ * error < 1e-15 (a few ulp), far below anything the simulation can notice. */
 static inline double as_dbl(uint64_t b) { double d; memcpy(&d, &b, 8); return d; }
 static inline uint64_t as_u64(double d) { uint64_t b; memcpy(&b, &d, 8); return b; }
 
@@ -247,25 +242,9 @@ static inline double fexp(double x) {
     return p * as_dbl(e);
 }
 
-/* log(x) for a positive normal x: x = 2^e·m with m in [√½, √2),
- * log m = 2·atanh(s), s = (m−1)/(m+1), |s| <= 0.1716, series to s^19. */
-static inline double flog(double x) {
-    const uint64_t b = as_u64(x);
-    double e = as_dbl((b >> 52) | 0x4330000000000000ULL) - 4503599627370496.0 - 1023.0;
-    double m = as_dbl((b & 0x000fffffffffffffULL) | 0x3ff0000000000000ULL);
-    const int big = m > 1.4142135623730951;
-    m = big ? 0.5 * m : m;  e = big ? e + 1.0 : e;
-    const double s = (m - 1.0) / (m + 1.0), z = s * s;
-    double q = 1.0 / 19.0;
-    q = q * z + 1.0 / 17.0;  q = q * z + 1.0 / 15.0;  q = q * z + 1.0 / 13.0;  q = q * z + 1.0 / 11.0;
-    q = q * z + 1.0 / 9.0;   q = q * z + 1.0 / 7.0;   q = q * z + 1.0 / 5.0;   q = q * z + 1.0 / 3.0;
-    q = q * z + 1.0;
-    return e * 0.69314718055994530942 + 2.0 * s * q;
-}
-
 /* ═══ Small exported helpers ════════════════════════════════════════════════ */
 
-int32_t nfds_n_theta(int32_t nD, int32_t nV) { return 8 + nD * (nD - 1) + nV; }
+int32_t nfds_n_theta(int32_t nD, int32_t nV) { return 7 + nD * (nD - 1) + nV; }
 
 /* Smallest x with P(Poisson(2) <= x) >= q  (= R qpois(q, 2)); capped at 200. */
 double nfds_lambda_c(double q) {
@@ -320,7 +299,7 @@ typedef struct {
     int32_t *dh_list;                    /* next-month hosts grouped by deme          */
     /* fixed-size tables                                                         */
     double *cnt, *nPer, *freq, *fitK, *sEl, *lVs, *mW, *mWrow, *simf;
-    double *eb_u, *eb_u2, *eb_mu, *eb_em;  /* block buffers for step E (EB each)    */
+    double *eb_u, *eb_mu, *eb_em;          /* block buffers for step E (EB each)    */
     int32_t *gl_off, *gl_loc;  double *gl_val;            /* sparse G0 per genotype    */
     int32_t *vt_pat, npat;               /* VT profile (bitmask) per genotype          */
     int32_t *h_cmask;                    /* per host: bitmask of vaccines covering it   */
@@ -334,7 +313,7 @@ static void ws_free(ws_t *w, int32_t nD) {
                      w->h_deme, w->h_cap, w->h_nstr, w->h_head, w->h_nbac, w->h_id, w->h_cmask, w->vtab,
                      w->h_age, w->nh_deme, w->nh_cap, w->nh_nstr, w->nh_head, w->nh_id,
                      w->nd_gen, w->nd_next, w->dh_list, w->cnt, w->nPer, w->freq, w->fitK,
-                     w->sEl, w->lVs, w->mW, w->mWrow, w->simf, w->eb_u, w->eb_u2, w->eb_mu, w->eb_em, w->gl_off, w->gl_loc, w->gl_val, w->vt_pat,
+                     w->sEl, w->lVs, w->mW, w->mWrow, w->simf, w->eb_u, w->eb_mu, w->eb_em, w->gl_off, w->gl_loc, w->gl_val, w->vt_pat,
                      w->dh_start, w->dh_cnt, w->d_off, w->d_cnt };
     for (size_t i = 0; i < sizeof(ptrs) / sizeof(ptrs[0]); i++) free(ptrs[i]);
     if (w->age_tab) { for (int32_t d = 0; d < nD; d++) alias_free(&w->age_tab[d]); free(w->age_tab); }
@@ -373,7 +352,7 @@ static int ws_alloc(ws_t *w, const nfds_data *D) {
     ALLOC(w->sEl, double, nL);  ALLOC(w->lVs, double, nV);
     ALLOC(w->mW, double, (int64_t)nD * nD);   ALLOC(w->mWrow, double, nD);
     ALLOC(w->simf, double, (int64_t)D->nC * nD);
-    ALLOC(w->eb_u, double, EB);  ALLOC(w->eb_u2, double, EB);  ALLOC(w->eb_mu, double, EB);  ALLOC(w->eb_em, double, EB);
+    ALLOC(w->eb_u, double, EB);  ALLOC(w->eb_mu, double, EB);  ALLOC(w->eb_em, double, EB);
     ALLOC(w->dh_start, int32_t, nD + 1); ALLOC(w->dh_cnt, int32_t, nD);
     ALLOC(w->d_off, int32_t, nD + 1);    ALLOC(w->d_cnt, int32_t, nD);
     ALLOC(w->vt_pat, int32_t, nG);
@@ -452,15 +431,11 @@ int32_t nfds_simulate(const nfds_data *D, const double *theta, int32_t ntheta,
     const double w_sel       = theta[2];
     const double migration   = theta[3] * 0.2;          /* immigration per month, 0–0.2   */
     const double co_inf      = theta[4];
-    const double alpha       = theta[5];                /* Pareto shape (> 1)             */
-    const double x_m         = theta[6];                /* immunity clearance probability */
-    const double lambda_c    = nfds_lambda_c(theta[7]); /* mean strain-ceiling excess     */
-    if (!(alpha > 1.0) || !(x_m >= 0.0 && x_m <= 1.0) || !(co_inf >= 0.0)) return NFDS_EBADPAR;
+    const double x_m         = theta[5];                /* immunity clearance probability */
+    const double lambda_c    = nfds_lambda_c(theta[6]); /* mean strain-ceiling excess     */
+    if (!(x_m >= 0.0 && x_m <= 1.0) || !(co_inf >= 0.0)) return NFDS_EBADPAR;
     const double p_land = co_inf / (1.0 + co_inf);       /* burst lands in an occupied host */
     const double rho = lambda_c > 0.0 ? exp(-1.0 / lambda_c) : 0.0;   /* P(room for one more strain) */
-    /* Pareto with mean 1: scale x_min = (α−1)/α; α = ∞ (or huge) means W ≡ 1. */
-    const int    use_pareto = isfinite(alpha) && alpha < 1e8;
-    const double par_xmin = (alpha - 1.0) / alpha, par_inv = 1.0 / alpha;
     const double inv_keep = x_m < 1.0 ? 1.0 / (1.0 - x_m) : 0.0;   /* rescales u after the x_m test */
 
     ws_t W_;  ws_t *w = &W_;
@@ -470,7 +445,7 @@ int32_t nfds_simulate(const nfds_data *D, const double *theta, int32_t ntheta,
     rng_t R_;  rng_t *rg = &R_;  rng_seed(rg, seed);
 
     /* Host travel matrix mW[d1 + nD*d2] (×0.1) and total leaving rate per deme. */
-    int32_t pi = 8;
+    int32_t pi = 7;
     for (int32_t i = 0; i < nD * nD; i++) w->mW[i] = 0.0;
     for (int32_t d1 = 0; d1 < nD; d1++) for (int32_t d2 = 0; d2 < nD; d2++) {
         if (d1 == d2) continue;
@@ -611,27 +586,27 @@ int32_t nfds_simulate(const nfds_data *D, const double *theta, int32_t ntheta,
             mean_scale = (double)n / s;
         }
 
-        /* ── E. Offspring: immunity clearance (x_m), then Poisson(λ·W), W ~ Pareto ──
+        /* ── E. Offspring: immunity clearance (x_m), then Poisson(λ) ───────────
          *  Done in blocks of EB bacteria, in three passes, so that the expensive
-         *  maths (log, exp) runs as SIMD over the whole block:
-         *    pass 1 (scalar)  random numbers, immunity test, λ from the tables
-         *    pass 2 (SIMD)    W = x_min·u^(−1/α);  μ = λ·W;  e^(−μ)
-         *    pass 3 (scalar)  Poisson(μ) by inversion from e^(−μ) (PTRS if μ ≥ 12) */
+         *  maths (exp) runs as SIMD over the whole block:
+         *    pass 1 (scalar)  one uniform, immunity test, λ from the tables
+         *    pass 2 (SIMD)    e^(−λ), the first term of the Poisson inversion
+         *    pass 3 (scalar)  Poisson(λ) by inversion from e^(−λ) (PTRS if λ ≥ 12) */
         int64_t total = 0;
         for (int64_t i0 = 0; i0 < n; i0 += EB) {
             const int32_t nb = (int32_t)(n - i0 < EB ? n - i0 : EB);
-            double *bu = w->eb_u, *bu2 = w->eb_u2, *bmu = w->eb_mu, *bem = w->eb_em;
-            /* pass 1: one uniform u serves two draws — u < x_m means "cleared by
+            double *bu = w->eb_u, *bmu = w->eb_mu, *bem = w->eb_em;
+            /* pass 1: ONE uniform u serves both draws — u < x_m means "cleared by
              * immunity"; otherwise (u − x_m)/(1 − x_m) is again uniform on (0, 1)
-             * and becomes the Pareto draw.  u2 drives the Poisson inversion. */
+             * and drives the Poisson inversion in pass 3 (one random number per
+             * bacterium instead of two). */
             for (int32_t j = 0; j < nb; j++) {
                 const int64_t i = i0 + j;
                 const int32_t hh = w->b_host[i], d = w->h_deme[hh], g = w->b_gen[i];
                 const double u = runif(rg);
-                if (u < x_m) { w->off[i] = -1; bu[j] = 0.5; bmu[j] = 0.0; bu2[j] = 0.0; continue; }
+                if (u < x_m) { w->off[i] = -1; bu[j] = 0.5; bmu[j] = 0.0; continue; }
                 w->off[i] = 0;
                 bu[j] = (u - x_m) * inv_keep;
-                bu2[j] = runif(rg);
                 double vf;
                 if (npat > 0) vf = w->vtab[((int64_t)d * npat + w->h_cmask[hh]) * npat + w->vt_pat[g]];
                 else {                                               /* rare path: > 6 vaccines */
@@ -646,9 +621,7 @@ int32_t nfds_simulate(const nfds_data *D, const double *theta, int32_t ntheta,
                 /* λ_i = F_gd·(1−m)·K_d/N_d (fitK) × vaccine factor (× mean scale) */
                 bmu[j] = w->fitK[g + (int64_t)nG * d] * vf * mean_scale;
             }
-            /* pass 2 (SIMD): Pareto weight and e^(−μ) */
-            if (use_pareto)
-                for (int32_t j = 0; j < nb; j++) bmu[j] *= par_xmin * fexp(-flog(bu[j]) * par_inv);
+            /* pass 2 (SIMD): e^(−λ) = P(no offspring), where the inversion starts */
             for (int32_t j = 0; j < nb; j++) bem[j] = fexp(-bmu[j]);
             /* pass 3: Poisson draws */
             for (int32_t j = 0; j < nb; j++) {
@@ -657,8 +630,8 @@ int32_t nfds_simulate(const nfds_data *D, const double *theta, int32_t ntheta,
                 const double mu = bmu[j];
                 if (!(mu < 1e15)) { ret = NFDS_FAIL; goto done; }    /* non-finite / absurd rate */
                 int64_t o;
-                if (mu < 12.0) {      /* inversion: walk up F(x) until it passes u2 */
-                    double pk = bem[j], F = pk;  const double u2 = bu2[j];
+                if (mu < 12.0) {      /* inversion: walk up F(x) until it passes u */
+                    double pk = bem[j], F = pk;  const double u2 = bu[j];
                     o = 0;
                     while (u2 > F && o < 1000) { o++; pk *= mu * INV[o]; F += pk; }
                 } else o = rpois(rg, mu);

@@ -163,9 +163,9 @@ end   # @testset "func"
     nT    = length(state.eqm_dates)
     θ_def = default_θ(nD, nV)
     nmw   = nD * (nD - 1)
-    iMW   = N_BASE .+ (1:nmw)                 # mWithin positions in θ (N_BASE = 8)
+    iMW   = N_BASE .+ (1:nmw)                 # mWithin positions in θ (N_BASE = 7)
     iVS   = N_BASE + nmw .+ (1:nV)            # vSelected positions in θ
-    iA, iX, iL = 6, 7, 8                      # paretoAlpha, x_m, lambdaC_q
+    iX, iL = 6, 7                             # x_m, lambdaC_q
 
     @testset "build_state — dimensions" begin
         @test state.nD == 3
@@ -291,7 +291,7 @@ end   # @testset "func"
         @test !isequal(a, b)
     end
 
-    # ── Added 2026-12-08: shared C core, Pareto transmission, x_m, strain ceiling ──
+    # ── Added 2026-12-08: shared C core, x_m, strain ceiling ──────────────────
     @testset "same explicit seed gives the identical run (C core is deterministic)" begin
         buf1 = alloc_sim_buffer(state);  buf2 = alloc_sim_buffer(state)
         c1, d1 = sim_core!(θ_def, state, buf1; obs = true, seed = UInt64(42))
@@ -299,26 +299,22 @@ end   # @testset "func"
         @test c1 == c2 && d1 == d2 && buf1.result == buf2.result
     end
 
-    @testset "heavier Pareto tail (small paretoAlpha) means more bacteria transmit nothing" begin
-        # Same mean λ, but with W ~ Pareto most bacteria get a small W:
-        # P(no offspring) = E[exp(−λW)] ≥ exp(−λ) (Jensen), more so for small α.
-        # Averaged over several seeds: a very heavy tail can make a single small
-        # fixture run die out (and the fixture's host ages are not seeded).
-        function p_zero(α)
-            out = Float64[]
-            for sd in 1:8
-                θ = copy(θ_def);  θ[iA] = α;  θ[iX] = 0.0;  θ[iMW] .= 0.0
-                buf = alloc_sim_buffer(state);  rec = SimRecord(10^7)
-                Random.seed!(sd);  simulate!(θ, state, buf; rec = rec) || continue
-                months = state.n_gen - state.t_min
-                push!(out, length(rec.h_hid) / (months * length(rec.f_hid)))  # clearances per bacterium-month (≈)
-            end
-            return out
+    @testset "offspring are plain Poisson (2026-12-15: no transmission weight)" begin
+        # With x_m = 0, no co-infection and no migration the population sits at
+        # its carrying capacity, so the mean offspring number λ̄ ≈ 1 and the
+        # share of bacteria that leave none is e^(−λ̄) ≈ 0.37.  A heavy-tailed
+        # weight W on λ (removed on 2026-12-15) would push this well above 0.5,
+        # because E[e^(−λW)] ≥ e^(−λ) (Jensen's inequality).
+        θ = copy(θ_def);  θ[iX] = 0.0;  θ[iMW] .= 0.0;  θ[4] = 0.0;  θ[5] = 0.0
+        share = Float64[]
+        for sd in 1:8
+            buf = alloc_sim_buffer(state);  rec = SimRecord(10^7)
+            Random.seed!(sd);  simulate!(θ, state, buf; rec = rec) || continue
+            months = state.n_gen - state.t_min
+            push!(share, length(rec.h_hid) / (months * length(rec.f_hid)))
         end
-        heavy, poisson = p_zero(1.1), p_zero(Inf)
-        @test length(heavy) >= 3 && length(poisson) >= 3
-        @test mean(heavy) > mean(poisson) + 0.1
-        @test_throws ArgumentError simulate(setindex!(copy(θ_def), 1.0, iA), state)   # α must be > 1
+        @test length(share) >= 5
+        @test 0.25 < mean(share) < 0.50
     end
 
     @testset "x_m: immunity clears bacteria before they transmit" begin
@@ -557,9 +553,9 @@ end   # @testset "nfds"
     @testset "param_names and prior_bounds match the v2-R prior" begin
         nD, nV = 3, 2
         pn = param_names(nD, nV)
-        @test length(pn) == 8 + nD*(nD-1) + nV
-        @test pn[1:8] == ["propStrong", "fSelected", "wSelected", "migration", "coInf",
-                          "paretoAlpha", "x_m", "lambdaC_q"]
+        @test length(pn) == 7 + nD*(nD-1) + nV
+        @test pn[1:7] == ["propStrong", "fSelected", "wSelected", "migration", "coInf",
+                          "x_m", "lambdaC_q"]
         for d1 in 1:nD, d2 in 1:nD
             d1 == d2 || @test "mWithin_$(d1)_$(d2)" ∈ pn
         end
@@ -567,8 +563,7 @@ end   # @testset "nfds"
         lo, hi = prior_bounds(nD, nV)
         @test (lo[2], hi[2]) == (1e-6, 0.22)        # fSelected
         @test (lo[3], hi[3]) == (1e-6, 0.15)        # wSelected
-        @test (lo[6], hi[6]) == (1.05, 5.0)          # paretoAlpha
-        @test all(lo[[1; 4; 5; 7:end]] .== 0) && all(hi[[1; 4; 5; 7:end]] .== 1)
+        @test all(lo[[1; 4:end]] .== 0) && all(hi[[1; 4:end]] .== 1)
     end
 
     @testset "sample_prior stays inside the prior" begin
