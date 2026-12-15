@@ -24,8 +24,8 @@ Choose the version with the first argument:
 
 ```bash
 cd src_v2_julia
-bash sangerHPC.sh                 # v2_julia (default): 7 threads, 8000 MB, queue "basement"
-bash sangerHPC.sh v2_r            # expanded R model:   20 slots, 12000 MB, "basement"
+bash sangerHPC.sh                 # v2_julia (default): 7 threads, 8000 MB, queue "week"
+bash sangerHPC.sh v2_r            # expanded R model:   20 slots, 12000 MB, "week"
 bash sangerHPC.sh v1              # baseline R model:   20 slots, 12000 MB, "basement"
 bash sangerHPC.sh v2_julia 10 12000 long    # override threads, memory (MB), queue
 ```
@@ -46,10 +46,10 @@ bash sangerHPC.sh v2_julia 10 12000 long    # override threads, memory (MB), que
    locally, 2 at a time.
 
 **Time limits and restarts.** A fit resumes automatically from the generations
-already saved in its folder. Both v2 versions use the `basement` queue (long
-jobs) by default; if a job still stops early (queue limit, node failure, or a
-shorter queue given as the 4th argument), run the same `sangerHPC.sh` command again: the pilot is reused and
-each fit continues where it stopped. The log prints the run time and
+already saved in its folder. Both v2 versions use the `week` queue by default,
+so a long fit is expected to need more than one submission: when a job stops
+(queue limit, node failure), run the same `sangerHPC.sh` command again — the
+pilot is reused and each fit continues where it stopped. The log prints the run time and
 simulations per second of every generation (§7.2).
 
 Inside the container each array element runs `run.sh <version> <seed entry>`.
